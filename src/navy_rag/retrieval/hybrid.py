@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any
 
 from langchain_core.callbacks import CallbackManagerForRetrieverRun
 from langchain_core.documents import Document
@@ -116,7 +115,6 @@ def _chunk_signature(doc: Document) -> tuple[str, int, int, str]:
 
 
 def _get_or_build_bm25_index(
-    vectorstore: Any,
     audience: str | None = None,
 ) -> _BM25CorpusIndex | None:
     """Load corpus chunks from ChromaDB and cache an in-memory BM25Okapi index."""
@@ -124,43 +122,30 @@ def _get_or_build_bm25_index(
     if cache_key in _BM25_CACHE:
         return _BM25_CACHE[cache_key]
 
-    collection = getattr(vectorstore, "_collection", None)
-    if collection is None or not hasattr(collection, "get"):
-        return None
+    from navy_rag.ingestion.embedder import fetch_corpus_chunks
 
-    try:
-        where_filter = {"audience": audience} if audience else None
-        raw = collection.get(where=where_filter, include=["documents", "metadatas"])
-    except Exception as exc:
-        logger.debug("Skipping BM25 index build (collection unavailable): %s", exc)
-        return None
-
-    if not isinstance(raw, dict):
-        return None
-
-    raw_docs = raw.get("documents") or []
-    raw_metas = raw.get("metadatas") or []
-    if not raw_docs:
-        return None
-
-    documents: list[Document] = []
-    tokenized_corpus: list[list[str]] = []
-
-    for content, meta in zip(raw_docs, raw_metas, strict=False):
-        if not content:
-            continue
-        doc = Document(page_content=content, metadata=dict(meta or {}))
-        tokens = _document_to_bm25_tokens(doc)
-        if tokens:
-            documents.append(doc)
-            tokenized_corpus.append(tokens)
-
+    documents = fetch_corpus_chunks(audience=audience)
     if not documents:
         return None
 
-    index = _BM25CorpusIndex(bm25=BM25Okapi(tokenized_corpus), documents=documents)
+    tokenized_corpus: list[list[str]] = []
+    indexed_documents: list[Document] = []
+    for doc in documents:
+        tokens = _document_to_bm25_tokens(doc)
+        if tokens:
+            indexed_documents.append(doc)
+            tokenized_corpus.append(tokens)
+
+    if not indexed_documents:
+        return None
+
+    index = _BM25CorpusIndex(bm25=BM25Okapi(tokenized_corpus), documents=indexed_documents)
     _BM25_CACHE[cache_key] = index
-    logger.info("Cached BM25 lexical index over %d chunks (audience=%s)", len(documents), audience)
+    logger.info(
+        "Cached BM25 lexical index over %d chunks (audience=%s)",
+        len(indexed_documents),
+        audience,
+    )
     return index
 
 
@@ -170,7 +155,6 @@ class HybridRetriever(BaseRetriever):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     dense_retriever: BaseRetriever
-    vectorstore: Any
     audience: str | None = None
     k: int = 6
     fetch_k: int = 25
@@ -187,7 +171,7 @@ class HybridRetriever(BaseRetriever):
     ) -> list[Document]:
         dense_docs = self.dense_retriever.invoke(query)
 
-        bm25_index = _get_or_build_bm25_index(self.vectorstore, audience=self.audience)
+        bm25_index = _get_or_build_bm25_index(audience=self.audience)
         if bm25_index is None:
             return dense_docs[: self.k]
 

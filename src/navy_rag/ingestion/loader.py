@@ -10,11 +10,10 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-
-# TODO: migrate to langchain-pypdf once langchain-community splits
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_core.documents import Document
 from pypdf import PdfReader
+from pypdf.errors import PdfReadError
 
 from navy_rag.config import settings
 from navy_rag.ingestion.downloader import compute_file_sha256
@@ -54,7 +53,7 @@ def _load_manifest_metadata() -> dict[str, dict[str, Any]]:
             for doc in docs
             if "filename" in doc
         }
-    except Exception as exc:
+    except (yaml.YAMLError, OSError, KeyError, ValueError, TypeError) as exc:
         logger.debug("Failed reading manifest metadata from %s: %s", manifest_path, exc)
         return {}
 
@@ -70,7 +69,7 @@ def _pdf_title(path: Path) -> str | None:
         meta = reader.metadata
         if meta and meta.title and meta.title.strip().lower() not in ("", "untitled"):
             return meta.title.strip()
-    except Exception as exc:
+    except (PdfReadError, OSError, ValueError) as exc:
         logger.debug("Failed reading PDF metadata from %s: %s", path.name, exc)
     return None
 
@@ -241,7 +240,7 @@ def load_all(
     for pdf_path in pdfs:
         try:
             docs.extend(load_pdf(pdf_path))
-        except Exception as exc:
+        except (PdfReadError, OSError, ValueError) as exc:
             logger.error("Failed loading %s: %s", pdf_path.name, exc)
 
     logger.info("Loaded %d total pages across %d document(s)", len(docs), len(pdfs))

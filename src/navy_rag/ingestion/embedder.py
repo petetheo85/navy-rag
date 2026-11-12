@@ -9,6 +9,7 @@ import time
 from collections.abc import Sequence
 
 import chromadb
+from chromadb.errors import ChromaError
 from langchain_chroma import Chroma
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
@@ -17,17 +18,19 @@ from navy_rag.config import settings
 
 logger = logging.getLogger(__name__)
 
-
 _EMBEDDINGS_CACHE: dict[str, Embeddings] = {}
 _VECTORSTORE_CACHE: dict[str, Chroma] = {}
+_CLIENT_CACHE: chromadb.PersistentClient | None = None
 
 
 def clear_vectorstore_cache() -> None:
-    """Clear cached vector store, embeddings, and BM25 index instances."""
+    """Clear cached vector store, client, embeddings, and BM25 index instances."""
+    global _CLIENT_CACHE
     from navy_rag.retrieval.hybrid import clear_bm25_cache
 
     _VECTORSTORE_CACHE.clear()
     _EMBEDDINGS_CACHE.clear()
+    _CLIENT_CACHE = None
     clear_bm25_cache()
 
 
@@ -58,13 +61,30 @@ def _build_embeddings() -> Embeddings:
     return inst
 
 
+def get_chroma_client() -> chromadb.PersistentClient:
+    """Return a cached Chroma PersistentClient bound to the configured directory."""
+    global _CLIENT_CACHE
+    if _CLIENT_CACHE is not None:
+        return _CLIENT_CACHE
+
+    settings.chroma_db_dir.mkdir(parents=True, exist_ok=True)
+    _CLIENT_CACHE = chromadb.PersistentClient(path=str(settings.chroma_db_dir))
+    return _CLIENT_CACHE
+
+
+def get_chroma_collection(name: str | None = None) -> chromadb.Collection:
+    """Return the active Chroma collection instance directly from the client."""
+    client = get_chroma_client()
+    return client.get_or_create_collection(name=name or settings.chroma_collection)
+
+
 def get_vectorstore() -> Chroma:
     """Return a cached Chroma client bound to the configured persistent directory."""
     cache_key = f"{settings.chroma_db_dir}_{settings.chroma_collection}"
     if cache_key in _VECTORSTORE_CACHE:
         return _VECTORSTORE_CACHE[cache_key]
 
-    client = chromadb.PersistentClient(path=str(settings.chroma_db_dir))
+    client = get_chroma_client()
     embeddings = _build_embeddings()
     store = Chroma(
         client=client,
@@ -85,25 +105,63 @@ def generate_chunk_id(chunk: Document) -> str:
     return f"{doc_id}_rev{rev}_ch{change}_{chunk_index:04d}"
 
 
-def _get_ingested_count(vectorstore: Chroma, filename: str) -> int:
-    result = vectorstore._collection.get(
-        where={"filename": filename},
-        include=[],
-    )
-    return len(result["ids"])
+def get_ingested_chunk_count(
+    filename: str,
+    collection: chromadb.Collection | None = None,
+) -> int:
+    """Count stored chunks associated with a specific filename."""
+    col = collection if collection is not None else get_chroma_collection()
+    records = col.get(where={"filename": filename}, include=[])
+    return len(records.get("ids", []))
 
 
-def _get_ingested_file_sha256(vectorstore: Chroma, filename: str) -> str | None:
-    result = vectorstore._collection.get(
-        where={"filename": filename},
-        limit=1,
-        include=["metadatas"],
-    )
-    metadatas = result.get("metadatas") or []
+def get_ingested_file_sha256(
+    filename: str,
+    collection: chromadb.Collection | None = None,
+) -> str | None:
+    """Retrieve stored file SHA-256 digest for an ingested document."""
+    col = collection if collection is not None else get_chroma_collection()
+    records = col.get(where={"filename": filename}, limit=1, include=["metadatas"])
+    metadatas = records.get("metadatas") or []
     if metadatas and isinstance(metadatas[0], dict):
         sha = metadatas[0].get("file_sha256")
         return sha if isinstance(sha, str) and sha else None
     return None
+
+
+def fetch_corpus_chunks(audience: str | None = None) -> list[Document]:
+    """Fetch stored corpus chunks from ChromaDB for lexical index construction."""
+    where_filter = {"audience": audience} if audience else None
+    try:
+        col = get_chroma_collection()
+        raw = col.get(where=where_filter, include=["documents", "metadatas"])
+    except (ChromaError, ValueError, RuntimeError, OSError) as exc:
+        logger.debug("Failed reading corpus chunks from ChromaDB: %s", exc)
+        return []
+
+    raw_docs = raw.get("documents") or []
+    raw_metas = raw.get("metadatas") or []
+    documents: list[Document] = []
+    for content, meta in zip(raw_docs, raw_metas, strict=False):
+        if content:
+            documents.append(Document(page_content=content, metadata=dict(meta or {})))
+    return documents
+
+
+def _normalize_chunk_metadata(chunk: Document) -> None:
+    """Ensure required versioning and routing fields exist on document metadata."""
+    if "base_ssic" not in chunk.metadata or not chunk.metadata["base_ssic"]:
+        chunk.metadata["base_ssic"] = chunk.metadata.get("instruction_number", "")
+    if "revision" not in chunk.metadata or chunk.metadata["revision"] is None:
+        chunk.metadata["revision"] = "BASE"
+    if "change" not in chunk.metadata:
+        chunk.metadata["change"] = 0
+    else:
+        chunk.metadata["change"] = int(chunk.metadata["change"])
+    if "is_latest" not in chunk.metadata:
+        chunk.metadata["is_latest"] = True
+    else:
+        chunk.metadata["is_latest"] = bool(chunk.metadata["is_latest"])
 
 
 def _add_documents_with_retry(
@@ -143,35 +201,29 @@ def _add_documents_with_retry(
             time.sleep(backoff)
 
 
-def embed_and_store(
-    chunks: Sequence[Document],
-    *,
-    skip_existing: bool = True,
-    changed_filenames: set[str] | None = None,
-    batch_size: int = 50,
-) -> int:
-    """
-    Embed and persist document chunks into ChromaDB in batches.
-
-    Returns the total number of chunks stored.
-    """
-    if not chunks:
-        logger.warning("No chunks provided for embedding.")
-        return 0
-
-    vectorstore = get_vectorstore()
-
-    by_file: dict[str, list[Document]] = {}
+def _partition_chunks_by_file(chunks: Sequence[Document]) -> dict[str, list[Document]]:
+    """Group document chunks by their source filename."""
+    grouped: dict[str, list[Document]] = {}
     for chunk in chunks:
         fname = chunk.metadata.get("filename", "unknown")
-        by_file.setdefault(fname, []).append(chunk)
+        grouped.setdefault(fname, []).append(chunk)
+    return grouped
 
+
+def _resolve_stale_files(
+    grouped_chunks: dict[str, list[Document]],
+    collection: chromadb.Collection,
+    *,
+    skip_existing: bool,
+    changed_filenames: set[str] | None,
+) -> list[Document]:
+    """Filter candidate chunks against stored hashes and purge replaced files."""
     to_store: list[Document] = []
-    for fname, file_chunks in by_file.items():
-        existing_count = _get_ingested_count(vectorstore, fname)
+    for fname, file_chunks in grouped_chunks.items():
+        existing_count = get_ingested_chunk_count(fname, collection=collection)
         incoming_sha256 = file_chunks[0].metadata.get("file_sha256") if file_chunks else None
         existing_sha256 = (
-            _get_ingested_file_sha256(vectorstore, fname) if existing_count > 0 else None
+            get_ingested_file_sha256(fname, collection=collection) if existing_count > 0 else None
         )
         force_file = changed_filenames is not None and fname in changed_filenames
         hash_mismatch = bool(
@@ -190,9 +242,34 @@ def embed_and_store(
                 existing_count,
                 len(file_chunks),
             )
-            vectorstore._collection.delete(where={"filename": fname})
+            collection.delete(where={"filename": fname})
 
         to_store.extend(file_chunks)
+    return to_store
+
+
+def embed_and_store(
+    chunks: Sequence[Document],
+    *,
+    skip_existing: bool = True,
+    changed_filenames: set[str] | None = None,
+    batch_size: int = 50,
+) -> int:
+    """Embed and persist document chunks into ChromaDB in batches."""
+    if not chunks:
+        logger.warning("No chunks provided for embedding.")
+        return 0
+
+    vectorstore = get_vectorstore()
+    collection = get_chroma_collection()
+
+    grouped_chunks = _partition_chunks_by_file(chunks)
+    to_store = _resolve_stale_files(
+        grouped_chunks,
+        collection,
+        skip_existing=skip_existing,
+        changed_filenames=changed_filenames,
+    )
 
     if not to_store:
         logger.info("All documents are up-to-date in collection '%s'.", settings.chroma_collection)
@@ -202,19 +279,8 @@ def embed_and_store(
     total_batches = math.ceil(len(to_store) / batch_size)
     for i in range(0, len(to_store), batch_size):
         batch = to_store[i : i + batch_size]
-        for c in batch:
-            if "base_ssic" not in c.metadata or not c.metadata["base_ssic"]:
-                c.metadata["base_ssic"] = c.metadata.get("instruction_number", "")
-            if "revision" not in c.metadata or c.metadata["revision"] is None:
-                c.metadata["revision"] = "BASE"
-            if "change" not in c.metadata:
-                c.metadata["change"] = 0
-            else:
-                c.metadata["change"] = int(c.metadata["change"])
-            if "is_latest" not in c.metadata:
-                c.metadata["is_latest"] = True
-            else:
-                c.metadata["is_latest"] = bool(c.metadata["is_latest"])
+        for chunk in batch:
+            _normalize_chunk_metadata(chunk)
 
         ids = [generate_chunk_id(chunk) for chunk in batch]
         _add_documents_with_retry(vectorstore, batch, ids=ids)

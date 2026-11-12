@@ -11,6 +11,8 @@ from typing import Any
 import pypdfium2 as pdfium
 import yaml
 from pypdf import PdfReader, PdfWriter
+from pypdf.errors import PdfReadError
+from pypdfium2 import PdfiumError
 
 from navy_rag.config import settings
 
@@ -47,7 +49,7 @@ def get_document_metadata(filename: str) -> dict[str, str]:
                     "instruction_number": d.get("instruction_number", ""),
                     "source_agency": d.get("source_agency", ""),
                 }
-    except Exception as exc:
+    except (yaml.YAMLError, OSError, KeyError, TypeError) as exc:
         logger.debug("Failed reading manifest for %s: %s", filename, exc)
 
     from navy_rag.ingestion.loader import _derive_subcorpora_metadata
@@ -75,7 +77,7 @@ def render_pdf_page_image(filename: str, page_num: int, scale: float = 2.0) -> A
             page = doc[page_num - 1]
             return page.render(scale=scale).to_pil()
         logger.warning("Page %d out of range (1-%d) for %s", page_num, len(doc), filename)
-    except Exception as exc:
+    except (PdfiumError, OSError, ValueError) as exc:
         logger.error("Failed rendering page %d of %s to image: %s", page_num, filename, exc)
     return None
 
@@ -125,7 +127,7 @@ def get_page_text(filename: str, page_num: int) -> str | None:
         reader = PdfReader(str(path))
         if 1 <= page_num <= len(reader.pages):
             return reader.pages[page_num - 1].extract_text().strip()
-    except Exception as exc:
+    except (PdfReadError, OSError, ValueError) as exc:
         logger.error("Failed extracting text from %s page %d: %s", filename, page_num, exc)
     return None
 
@@ -166,6 +168,6 @@ def extract_pdf_pages(filename: str, pages: list[int]) -> bytes | None:
         out_buffer = io.BytesIO()
         writer.write(out_buffer)
         return out_buffer.getvalue()
-    except Exception as exc:
+    except (PdfReadError, OSError, ValueError) as exc:
         logger.error("Failed extracting pages %s from %s: %s", valid_pages, filename, exc)
         return None

@@ -201,15 +201,19 @@ class TestUpstreamConditionalProbing:
 
 
 class TestHashAwareDifferentialEmbedding:
+    @patch("navy_rag.ingestion.embedder.get_chroma_collection")
     @patch("navy_rag.ingestion.embedder.get_vectorstore")
     @patch("navy_rag.retrieval.hybrid.clear_bm25_cache")
     def test_reindexes_file_when_sha256_changes_with_identical_chunk_count(
         self,
         mock_clear_bm25,
         mock_get_vs,
+        mock_get_col,
     ):
         mock_vs = MagicMock()
         mock_get_vs.return_value = mock_vs
+        mock_col = MagicMock()
+        mock_get_col.return_value = mock_col
 
         def fake_collection_get(*, where, include, limit=None):
             fname = where["filename"]
@@ -223,7 +227,7 @@ class TestHashAwareDifferentialEmbedding:
                 return {"ids": ["id3", "id4"]}
             return {"ids": [], "metadatas": []}
 
-        mock_vs._collection.get.side_effect = fake_collection_get
+        mock_col.get.side_effect = fake_collection_get
 
         chunks = [
             Document(
@@ -268,7 +272,7 @@ class TestHashAwareDifferentialEmbedding:
             stored = embed_and_store(chunks, skip_existing=True)
 
         assert stored == 2
-        mock_vs._collection.delete.assert_called_once_with(where={"filename": "updated.pdf"})
+        mock_col.delete.assert_called_once_with(where={"filename": "updated.pdf"})
         mock_vs.add_documents.assert_called_once()
         added_docs = mock_vs.add_documents.call_args[0][0]
         assert len(added_docs) == 2

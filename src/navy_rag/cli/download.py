@@ -42,7 +42,7 @@ def execute(args: argparse.Namespace) -> int:
     logger.info("Executing Bronze corpus download...")
     records = sync_corpus(manifest_path=args.manifest, force=args.force)
 
-    logger.info("--- Ingestion Results ---")
+    logger.info("Ingestion results:")
     for r in records:
         logger.info(
             "[%s] %s -> %s (%d bytes, sha256=%s)",
@@ -56,7 +56,7 @@ def execute(args: argparse.Namespace) -> int:
     logger.info("Corpus synchronization complete. Processed %d documents.", len(records))
 
     if getattr(args, "all", False):
-        logger.info("--- Executing Sub-Corpora Crawlers (--all) ---")
+        logger.info("Executing sub-corpora crawlers (--all):")
         from navy_rag.config import settings
         from navy_rag.ingestion.crawlers.milpersman import DEFAULT_CATEGORIES, crawl_milpersman
         from navy_rag.ingestion.crawlers.uniform_regs import crawl_uniform_regs

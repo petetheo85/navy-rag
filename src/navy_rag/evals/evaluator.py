@@ -165,16 +165,12 @@ def evaluate_retriever(
 def format_benchmark_report(summary: BenchmarkSummary) -> str:
     """Format evaluation summary into an authentic ASCII/Markdown report table."""
     lines: list[str] = [
-        "==================================================================",
-        "                 NAVY RAG BENCHMARK EVALUATION REPORT             ",
-        "==================================================================",
+        "NAVY RAG BENCHMARK EVALUATION REPORT",
         f"Total Queries Evaluated: {summary.total_queries}",
         f"Overall Recall@3:        {summary.overall_recall_at_3 * 100:.1f}%",
         f"Overall Recall@5:        {summary.overall_recall_at_5 * 100:.1f}%",
         f"Overall MRR:             {summary.overall_mrr:.3f}",
-        "------------------------------------------------------------------",
         f"{'Category':<26} | {'Count':<5} | {'Recall@3':<8} | {'Recall@5':<8} | {'MRR':<5}",
-        "------------------------------------------------------------------",
     ]
 
     for cat, m in sorted(summary.category_metrics.items()):
@@ -183,8 +179,6 @@ def format_benchmark_report(summary: BenchmarkSummary) -> str:
         lines.append(
             f"{cat:<26} | {m.total_queries:<5} | {rec3_str} | {rec5_str} | {m.mrr:>5.3f}"
         )
-
-    lines.append("------------------------------------------------------------------")
 
     misses = [r for r in summary.query_results if not r.hit_at_5]
     if misses:

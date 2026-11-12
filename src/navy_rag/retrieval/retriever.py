@@ -47,7 +47,6 @@ def get_retriever(
         )
         return HybridRetriever(
             dense_retriever=dense_retriever,
-            vectorstore=vectorstore,
             audience=audience,
             k=resolved_k,
             fetch_k=settings.mmr_fetch_k,

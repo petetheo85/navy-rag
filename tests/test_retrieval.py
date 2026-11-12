@@ -142,21 +142,16 @@ class TestHybridRRFAndDiversity:
         )
 
         dense_retriever = _DummyDenseRetriever(docs=[*neocs_chunks, re4_doc])
-        mock_vs = MagicMock()
         all_docs = [*neocs_chunks, re4_doc]
-        mock_vs._collection.get.return_value = {
-            "documents": [d.page_content for d in all_docs],
-            "metadatas": [d.metadata for d in all_docs],
-        }
 
         hybrid = HybridRetriever(
             dense_retriever=dense_retriever,
-            vectorstore=mock_vs,
             k=4,
             max_chunks_per_doc=2,
         )
 
-        results = hybrid.invoke("What does an RE-4 reenlistment code mean?")
+        with patch("navy_rag.ingestion.embedder.fetch_corpus_chunks", return_value=all_docs):
+            results = hybrid.invoke("What does an RE-4 reenlistment code mean?")
         assert len(results) == 4
         # RE-4 chunk is boosted into the top results and marked with bm25_hit=True
         re4_hits = [d for d in results if d.metadata.get("doc_id") == "milpersman_1133_020"]

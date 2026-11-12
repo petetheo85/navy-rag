@@ -7,6 +7,7 @@ import logging
 import re
 import tempfile
 from datetime import UTC, datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urljoin
@@ -30,12 +31,36 @@ MILPERSMAN_CATEGORY_BASE = (
 DEFAULT_CATEGORIES = ("1100-Recruiting", "1900-Separation")
 _HASH_CHUNK_BYTES = 65536
 _TIMEOUT_SECONDS = 30
-
-_ARTICLE_LINK_RE = re.compile(
-    r"<a[^>]*href=[\"']([^\"']+\.pdf[^\"']*)[\"'][^>]*>(.*?)</a>",
-    re.IGNORECASE | re.DOTALL,
-)
 _ARTICLE_NUM_RE = re.compile(r"\b(\d{4}-\d{3})\b")
+
+
+class MilpersmanHTMLParser(HTMLParser):
+    """Extract article links and link text from MyNavy HR HTML markup."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.links: list[tuple[str, str]] = []
+        self._current_href: str | None = None
+        self._current_text: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "a":
+            for attr_name, attr_val in attrs:
+                if attr_name.lower() == "href" and attr_val and ".pdf" in attr_val.lower():
+                    self._current_href = attr_val.strip()
+                    self._current_text = []
+                    break
+
+    def handle_data(self, data: str) -> None:
+        if self._current_href is not None:
+            self._current_text.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "a" and self._current_href is not None:
+            text = " ".join("".join(self._current_text).replace("&nbsp;", " ").split())
+            self.links.append((self._current_href, text))
+            self._current_href = None
+            self._current_text = []
 
 
 class MilpersmanArticle(BaseModel):
@@ -66,14 +91,13 @@ class MilpersmanAuditManifest(BaseModel):
 
 def extract_articles_from_html(html_text: str, category: str) -> list[MilpersmanArticle]:
     """Parse article numbers, titles, and PDF URLs from category HTML markup."""
+    parser = MilpersmanHTMLParser()
+    parser.feed(html_text)
+
     articles: list[MilpersmanArticle] = []
     seen_articles: set[str] = set()
 
-    for match in _ARTICLE_LINK_RE.finditer(html_text):
-        raw_href = match.group(1).strip()
-        link_text = re.sub(r"<[^>]+>", " ", match.group(2))
-        clean_text = " ".join(link_text.replace("&nbsp;", " ").split())
-
+    for raw_href, clean_text in parser.links:
         num_match = _ARTICLE_NUM_RE.search(clean_text) or _ARTICLE_NUM_RE.search(raw_href)
         if not num_match:
             continue

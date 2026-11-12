@@ -8,6 +8,7 @@ import logging
 import re
 from datetime import UTC, datetime
 from html import unescape
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urljoin
@@ -86,6 +87,75 @@ def _sanitize_for_pdf(text: str) -> str:
     return text.encode("latin-1", "replace").decode("latin-1")
 
 
+class UniformLinkHTMLParser(HTMLParser):
+    """Extract hyperlinked navigation sections from HTML."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.links: list[tuple[str, str]] = []
+        self._current_href: str | None = None
+        self._current_text: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "a":
+            for attr_name, attr_val in attrs:
+                if attr_name.lower() == "href" and attr_val:
+                    self._current_href = attr_val.strip()
+                    self._current_text = []
+                    break
+
+    def handle_data(self, data: str) -> None:
+        if self._current_href is not None:
+            self._current_text.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "a" and self._current_href is not None:
+            clean_text = " ".join("".join(self._current_text).replace("&nbsp;", " ").split())
+            self.links.append((self._current_href, unescape(clean_text)))
+            self._current_href = None
+            self._current_text = []
+
+
+class UniformSectionHTMLParser(HTMLParser):
+    """Parse text blocks from HTML markup while omitting script/style contents."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._buffer: list[str] = []
+        self.blocks: list[str] = []
+        self._ignore: bool = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        lower_tag = tag.lower()
+        if lower_tag in ("script", "style"):
+            self._ignore = True
+        elif lower_tag in ("p", "div", "br", "section", "h1", "h2", "h3", "h4", "li"):
+            self._flush()
+
+    def handle_endtag(self, tag: str) -> None:
+        lower_tag = tag.lower()
+        if lower_tag in ("script", "style"):
+            self._ignore = False
+        elif lower_tag in ("p", "div", "section", "h1", "h2", "h3", "h4", "li"):
+            self._flush()
+
+    def handle_data(self, data: str) -> None:
+        if not self._ignore:
+            self._buffer.append(data)
+
+    def _flush(self) -> None:
+        if self._buffer:
+            raw_text = "".join(self._buffer)
+            cleaned = " ".join(unescape(raw_text).replace("\u00a0", " ").split())
+            if cleaned and "LEGAL & ADMINISTRATIVE LINKS" not in cleaned:
+                self.blocks.append(cleaned)
+            self._buffer = []
+
+    def close(self) -> None:
+        super().close()
+        self._flush()
+
+
 def discover_uniform_sections(
     session: requests.Session | None = None,
 ) -> dict[str, list[UniformSection]]:
@@ -95,22 +165,22 @@ def discover_uniform_sections(
     resp = http_session.get(UNIFORM_TOC_URL, timeout=_TIMEOUT_SECONDS)
     resp.raise_for_status()
 
+    parser = UniformLinkHTMLParser()
+    parser.feed(resp.text)
+
     chapters: dict[str, list[UniformSection]] = {}
     seen_urls: set[str] = set()
 
-    for match in re.finditer(r"<a[^>]+href=[\"']([^#\"']+)[\"'][^>]*>(.*?)</a>", resp.text):
-        raw_href = match.group(1).split("?")[0].rstrip("/")
-        full_url = urljoin(MYNAVYHR_BASE_URL, raw_href)
+    for raw_href, clean_title in parser.links:
+        clean_href = raw_href.split("#")[0].split("?")[0].rstrip("/")
+        full_url = urljoin(MYNAVYHR_BASE_URL, clean_href)
 
         if "Uniform-Regulations" not in full_url or "Table-of-Contents" in full_url:
             continue
 
-        raw_title = re.sub(r"<[^>]+>", " ", match.group(2)).strip()
-        clean_title = " ".join(unescape(raw_title).replace("&nbsp;", " ").split())
         if not clean_title or clean_title.lower() == "table of contents":
             continue
 
-        # Extract Chapter key (e.g. Chapter-1 through Chapter-7)
         ch_match = re.search(r"Chapter-(\d)", full_url, re.IGNORECASE)
         if not ch_match:
             continue
@@ -118,7 +188,6 @@ def discover_uniform_sections(
         ch_key = f"Chapter-{ch_match.group(1)}"
         slug = full_url.rstrip("/").split("/")[-1]
 
-        # Ignore redundant root chapter page links
         if slug.lower() == ch_key.lower():
             continue
 
@@ -143,7 +212,6 @@ def discover_uniform_sections(
 
 def extract_section_blocks(raw_html: str) -> list[str]:
     """Parse clean article and paragraph blocks from MyNavy HR HTML markup."""
-    # Find start of body content (strip site navigation and table-of-contents lists)
     match = re.search(
         r"(SECTION \d+.*?|\d{4}\..*?)(?=LEGAL & ADMINISTRATIVE LINKS|<div class=[\"']dnn_layout|$)",
         raw_html,
@@ -151,15 +219,10 @@ def extract_section_blocks(raw_html: str) -> list[str]:
     )
     body_raw = match.group(1) if match else raw_html
 
-    clean = re.sub(r"<script.*?</script>", "", body_raw, flags=re.DOTALL | re.IGNORECASE)
-    clean = re.sub(r"<style.*?</style>", "", clean, flags=re.DOTALL | re.IGNORECASE)
-    clean = re.sub(r"<br\s*/?>", "\n", clean, flags=re.IGNORECASE)
-    clean = re.sub(r"</p>", "\n\n", clean, flags=re.IGNORECASE)
-    clean = re.sub(r"<[^>]+>", " ", clean)
-    clean = unescape(clean)
-
-    blocks = [" ".join(line.split()) for line in clean.splitlines() if line.strip()]
-    return blocks
+    parser = UniformSectionHTMLParser()
+    parser.feed(body_raw)
+    parser.close()
+    return parser.blocks
 
 
 class NavyDirectivePDF(FPDF):

@@ -45,9 +45,8 @@ COPY data/manifests/ data/manifests/
 COPY data/raw/ data/raw/
 COPY chroma_db/ chroma_db/
 
-# Copy application assets and runtime source code
+# Copy application assets and Streamlit entrypoint
 COPY assets/ assets/
-COPY src/ src/
 COPY app.py ./
 
 # Ensure runtime directories exist and have correct permissions

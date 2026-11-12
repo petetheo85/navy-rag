@@ -53,3 +53,7 @@ derby.log
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Local agent scratch & guidelines
+AGENTS.md
+

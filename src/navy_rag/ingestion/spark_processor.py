@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
-import sys
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -31,8 +29,9 @@ def process_with_spark(
     parallelism: int = 4,
 ) -> int:
     """Execute parallel document extraction via PySpark and persist generated chunks."""
-    os.environ.setdefault("PYSPARK_PYTHON", sys.executable)
-    os.environ.setdefault("PYSPARK_DRIVER_PYTHON", sys.executable)
+    from navy_rag.config import configure_pyspark_env
+
+    configure_pyspark_env()
 
     try:
         from pyspark.sql import SparkSession

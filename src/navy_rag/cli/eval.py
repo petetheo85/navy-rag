@@ -34,6 +34,9 @@ def execute(args: argparse.Namespace) -> int:
         logger.warning("No evaluation queries to execute.")
         return 1
 
+    from navy_rag.config import validate_settings
+
+    validate_settings()
     logger.info("Initializing retriever (method=%s, k=%d)...", args.method, args.k)
     try:
         retriever = get_retriever(method=args.method, k=args.k)

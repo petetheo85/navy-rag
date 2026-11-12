@@ -73,3 +73,33 @@ def test_resolve_default_base_dir_cwd_fallback(tmp_path, monkeypatch):
     assert resolved == tmp_path
 
 
+def test_validate_settings_rejects_missing_key() -> None:
+    from navy_rag.config import Settings, validate_settings
+
+    bad_settings = Settings(llm_provider="google_genai", google_api_key=None)
+    with pytest.raises(ValueError, match="Missing required environment variable 'GOOGLE_API_KEY'"):
+        validate_settings(bad_settings)
+
+
+def test_validate_settings_rejects_placeholder_key() -> None:
+    from navy_rag.config import Settings, validate_settings
+
+    bad_settings = Settings(
+        llm_provider="google_genai",
+        google_api_key="your_google_api_key_here",
+    )
+    with pytest.raises(ValueError, match="Invalid or placeholder secret"):
+        validate_settings(bad_settings)
+
+
+def test_validate_settings_accepts_valid_key() -> None:
+    from navy_rag.config import Settings, validate_settings
+
+    valid_settings = Settings(
+        llm_provider="google_genai",
+        google_api_key="AIzaSyA1234567890abcdefghijklmnopqrst",
+    )
+    validate_settings(valid_settings)
+
+
+

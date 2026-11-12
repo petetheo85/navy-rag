@@ -62,6 +62,11 @@ def register_subcommand(subparsers: argparse._SubParsersAction) -> None:
 
 
 def execute(args: argparse.Namespace) -> int:
+    if not args.dry_run:
+        from navy_rag.config import validate_settings
+
+        validate_settings()
+
     logger.info(
         "Starting automated policy sync (all=%s, respect_cadence=%s, dry_run=%s, force=%s)...",
         args.all,

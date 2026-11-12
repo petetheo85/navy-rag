@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,9 +21,17 @@ from navy_rag.api.models import (
 )
 from navy_rag.chain.graph import run_graph
 from navy_rag.chain.rag_chain import stream_rag
-from navy_rag.config import settings
+from navy_rag.config import settings, validate_settings
 
 logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Validate configuration and secrets on application startup."""
+    validate_settings()
+    yield
+
 
 app = FastAPI(
     title="Navy RAG API",
@@ -29,6 +39,7 @@ app = FastAPI(
         "Knowledge retrieval and grounded Q&A service backed by published naval instructions."
     ),
     version="0.1.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -52,11 +63,11 @@ async def health() -> HealthResponse:
 
 
 @app.post("/api/chat", response_model=ChatResponse, tags=["rag"])
-async def chat(request: ChatRequest) -> ChatResponse:
+async def chat(request: ChatRequest) -> ChatResponse | StreamingResponse:
     """Process an inquiry through the RAG workflow with optional token streaming."""
     if request.stream:
 
-        async def token_stream():
+        async def token_stream() -> AsyncIterator[str]:
             async for token in stream_rag(
                 request.question,
                 audience=request.audience,

@@ -60,6 +60,9 @@ def register_subcommand(subparsers: argparse._SubParsersAction) -> None:
 
 
 def execute(args: argparse.Namespace) -> int:
+    from navy_rag.config import validate_settings
+
+    validate_settings()
     logger.info(
         "Starting ingestion (provider: %s, collection: %s)",
         settings.llm_provider,

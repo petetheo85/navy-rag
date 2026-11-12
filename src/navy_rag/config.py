@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import warnings
+import os
+import sys
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, computed_field, model_validator
+from pydantic import Field, computed_field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -23,6 +24,8 @@ def _resolve_default_base_dir() -> Path:
 
 
 class Settings(BaseSettings):
+    """Central configuration for Navy RAG pipelines and services."""
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -35,30 +38,22 @@ class Settings(BaseSettings):
     @computed_field
     @property
     def data_dir(self) -> Path:
-        p = self.base_dir / "data"
-        p.mkdir(parents=True, exist_ok=True)
-        return p
+        return self.base_dir / "data"
 
     @computed_field
     @property
     def chroma_db_dir(self) -> Path:
-        p = self.base_dir / "chroma_db"
-        p.mkdir(parents=True, exist_ok=True)
-        return p
+        return self.base_dir / "chroma_db"
 
     @computed_field
     @property
     def logs_dir(self) -> Path:
-        p = self.base_dir / "logs"
-        p.mkdir(parents=True, exist_ok=True)
-        return p
+        return self.base_dir / "logs"
 
     @computed_field
     @property
     def raw_data_dir(self) -> Path:
-        p = self.data_dir / "raw"
-        p.mkdir(parents=True, exist_ok=True)
-        return p
+        return self.data_dir / "raw"
 
     @computed_field
     @property
@@ -78,9 +73,11 @@ class Settings(BaseSettings):
     @computed_field
     @property
     def certs_dir(self) -> Path:
-        p = self.base_dir / "certs"
-        p.mkdir(parents=True, exist_ok=True)
-        return p
+        return self.base_dir / "certs"
+
+    # Listeners bind to 127.0.0.1 and this is not configurable
+    api_host: Literal["127.0.0.1"] = "127.0.0.1"
+    api_port: int = 8000
 
     # Bronze layer & DoD PKI settings
     dod_ca_bundle: Path | None = None
@@ -161,19 +158,38 @@ class Settings(BaseSettings):
             "citations": f"Verified [{self.citation_mode}]",
         }
 
-    @model_validator(mode="after")
-    def _validate_credentials(self) -> Settings:
-        key_map = {
-            "google_genai": self.google_api_key,
-            "openai": self.openai_api_key,
-            "anthropic": self.anthropic_api_key,
-        }
-        if not key_map.get(self.llm_provider):
-            warnings.warn(
-                f"No API key configured for provider '{self.llm_provider}'.",
-                stacklevel=2,
-            )
-        return self
+
+def configure_pyspark_env() -> None:
+    """Set PySpark driver and worker Python to current runtime executable."""
+    os.environ.setdefault("PYSPARK_PYTHON", sys.executable)
+    os.environ.setdefault("PYSPARK_DRIVER_PYTHON", sys.executable)
+
+
+def validate_settings(target_settings: Settings | None = None) -> None:
+    """Validate runtime credentials at startup, failing fast on missing or placeholder values."""
+    resolved = target_settings or settings
+    key_map = {
+        "google_genai": ("GOOGLE_API_KEY", resolved.google_api_key),
+        "openai": ("OPENAI_API_KEY", resolved.openai_api_key),
+        "anthropic": ("ANTHROPIC_API_KEY", resolved.anthropic_api_key),
+    }
+
+    env_var_name, key_value = key_map.get(resolved.llm_provider, (None, None))
+    if not env_var_name:
+        raise ValueError(f"Unsupported LLM provider '{resolved.llm_provider}'")
+
+    if not key_value or not key_value.strip():
+        raise ValueError(
+            f"Missing required environment variable '{env_var_name}' "
+            f"for provider '{resolved.llm_provider}'"
+        )
+
+    clean_value = key_value.strip()
+    placeholder_tokens = ("your_", "placeholder", "xxx", "todo")
+    if any(token in clean_value.lower() for token in placeholder_tokens) or len(clean_value) < 16:
+        raise ValueError(
+            f"Invalid or placeholder secret in environment variable '{env_var_name}'"
+        )
 
 
 settings = Settings()

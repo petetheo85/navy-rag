@@ -8,8 +8,13 @@ import sys
 from mcp.server.fastmcp import FastMCP
 
 from navy_rag.chain.graph import run_graph
+from navy_rag.chain.rag_chain import (
+    SCOPE_DISPLAY_METADATA,
+    consolidate_sources,
+    resolve_effective_scope,
+)
 from navy_rag.config import settings
-from navy_rag.ingestion.embedder import get_vectorstore
+from navy_rag.ingestion.embedder import get_chroma_collection
 
 logger = logging.getLogger(__name__)
 
@@ -23,57 +28,6 @@ mcp = FastMCP(
         "Unofficial demonstration project; not affiliated with or endorsed by the U.S. Navy."
     ),
 )
-
-
-def consolidate_sources(sources: list[dict]) -> list[dict]:
-    """Group citations by document and consolidate page numbers (e.g., pp. 5, 12)."""
-    grouped: dict[str, dict] = {}
-    for src in sources:
-        doc_name = (src.get("source") or "").strip()
-        filename = (src.get("filename") or "").strip()
-        key = filename or doc_name or "document"
-        display_name = doc_name or filename or "Navy Instruction"
-
-        if key not in grouped:
-            grouped[key] = {
-                "name": display_name,
-                "pages": set(),
-            }
-        elif doc_name and grouped[key]["name"] == filename:
-            grouped[key]["name"] = doc_name
-
-        page = src.get("page")
-        if page is not None:
-            try:
-                p_num = int(page)
-                if p_num > 0:
-                    grouped[key]["pages"].add(p_num)
-            except (ValueError, TypeError):
-                p_str = str(page).strip()
-                if p_str:
-                    grouped[key]["pages"].add(p_str)
-
-    consolidated = []
-    for item in grouped.values():
-        pages = item["pages"]
-        int_pages = sorted([p for p in pages if isinstance(p, int)])
-        str_pages = sorted([str(p) for p in pages if not isinstance(p, int)])
-        all_pages = [str(p) for p in int_pages] + str_pages
-
-        if len(all_pages) == 1:
-            page_text = f"p. {all_pages[0]}"
-        elif len(all_pages) > 1:
-            page_text = f"pp. {', '.join(all_pages)}"
-        else:
-            page_text = ""
-
-        consolidated.append(
-            {
-                "name": item["name"],
-                "page_text": page_text,
-            }
-        )
-    return consolidated
 
 
 @mcp.tool()
@@ -98,26 +52,18 @@ def search_navy_instructions(
             "Please try again."
         )
 
-    if scope == "in_scope_with_docs" and not sources:
-        scope = "referred"
-
-    labels = {
-        "in_scope_with_docs": "Sourced from Navy Instructions",
-        "in_scope_no_docs": "General Knowledge: No Policy Match",
-        "out_of_scope": "Outside Navy Recruiting Scope",
-        "referred": "Recruiter Referral: No Policy Match",
-    }
+    effective_scope = resolve_effective_scope(scope, sources)
 
     footer_lines = []
-    scope_text = labels.get(scope)
-    if scope_text:
+    if effective_scope in SCOPE_DISPLAY_METADATA:
+        _, scope_text = SCOPE_DISPLAY_METADATA[effective_scope]
         footer_lines.append(f"[{scope_text}]")
 
-    if scope == "in_scope_with_docs" and sources:
+    if effective_scope == "in_scope_with_docs" and sources:
         consolidated = consolidate_sources(sources)
         for item in consolidated:
             page_suffix = f" · {item['page_text']}" if item["page_text"] else ""
-            footer_lines.append(f"  • {item['name']}{page_suffix}")
+            footer_lines.append(f"  - {item['name']}{page_suffix}")
 
     if footer_lines:
         answer += "\n\n" + "\n".join(footer_lines)
@@ -162,8 +108,8 @@ def get_suggested_inquiries() -> list[str]:
 @mcp.tool()
 def get_document_summary(filename: str) -> str:
     """Retrieve metadata and sample content for a specific instruction document by filename."""
-    vectorstore = get_vectorstore()
-    results = vectorstore._collection.get(
+    collection = get_chroma_collection()
+    results = collection.get(
         where={"filename": filename},
         limit=3,
         include=["documents", "metadatas"],
@@ -186,6 +132,9 @@ def get_document_summary(filename: str) -> str:
 
 
 if __name__ == "__main__":
+    from navy_rag.config import validate_settings
+
+    validate_settings()
     transport = "stdio"
     if "--transport" in sys.argv:
         idx = sys.argv.index("--transport")

@@ -7,34 +7,41 @@ from __future__ import annotations
 
 import base64
 import html
+import logging
 import math
 import re
-import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent / "src"))
-
 import streamlit as st
-import streamlit.components.v1 as components
 
 from navy_rag.chain.graph import run_graph
-from navy_rag.config import settings
+from navy_rag.chain.rag_chain import (
+    SCOPE_DISPLAY_METADATA,
+    consolidate_sources,
+    resolve_effective_scope,
+)
+from navy_rag.config import settings, validate_settings
 from navy_rag.ingestion.pdf_slicer import (
     extract_pdf_pages,
     get_document_metadata,
     render_pdf_page_image,
 )
 
+logger = logging.getLogger("navy_rag.app")
+validate_settings()
+
+ASSETS_DIR = Path(__file__).parent / "assets"
+_FAVICON_PATH = ASSETS_DIR / "navy_eagle_gold.png"
+
 # Page configuration (must be the first Streamlit command)
 st.set_page_config(
     page_title="America's Navy | Recruiting Intelligence",
-    page_icon="⚓",
+    page_icon=str(_FAVICON_PATH) if _FAVICON_PATH.exists() else None,
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
-# Session state initialization
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
@@ -44,13 +51,9 @@ if "pending_question" not in st.session_state:
 if "is_generating" not in st.session_state:
     st.session_state.is_generating = False
 
-if "collapse_sidebar" not in st.session_state:
-    st.session_state.collapse_sidebar = False
-
 if "quota_state" not in st.session_state:
     st.session_state.quota_state = None
 
-# Evaluate dynamic server-derived quota cooldown state
 quota_state = st.session_state.get("quota_state")
 beacon_class = "specs-indicator"
 status_label = "System Online"
@@ -81,7 +84,6 @@ while st.session_state.messages and st.session_state.messages[-1].get("role") ==
 is_busy = bool(st.session_state.is_generating) or is_throttled
 
 
-# Static asset helpers and theme loading
 def get_base64_image(image_path: str | Path) -> str:
     path = Path(image_path)
     if path.exists():
@@ -90,7 +92,6 @@ def get_base64_image(image_path: str | Path) -> str:
     return ""
 
 
-ASSETS_DIR = Path(__file__).parent / "assets"
 LOGO_WHITE = get_base64_image(ASSETS_DIR / "navy_logo_white.png")
 EAGLE_GOLD = get_base64_image(ASSETS_DIR / "navy_eagle_gold.png")
 LOGO_TAGLINE_WHITE = get_base64_image(ASSETS_DIR / "navy_logo_tagline_white.png")
@@ -99,9 +100,7 @@ STYLE_FILE = ASSETS_DIR / "style.css"
 if STYLE_FILE.exists():
     st.markdown(f"<style>{STYLE_FILE.read_text(encoding='utf-8')}</style>", unsafe_allow_html=True)
 
-# Sidebar navigation and controls
 with st.sidebar:
-    # America's Navy brand lockup
     if LOGO_WHITE:
         st.markdown(
             f"""
@@ -143,11 +142,9 @@ with st.sidebar:
         for i, q in enumerate(examples):
             if st.button(q, key=f"ex_{i}", width="stretch", disabled=is_busy):
                 st.session_state.pending_question = q
-                st.session_state.collapse_sidebar = True
 
-    # Distinct Reset Briefing Button
     if st.button(
-        "↺ Reset Briefing / Clear Chat",
+        "Reset Briefing / Clear Chat",
         key="btn_reset_briefing",
         type="primary",
         width="stretch",
@@ -158,7 +155,6 @@ with st.sidebar:
         st.session_state.is_generating = False
         st.rerun()
 
-    # Anchored sidebar footer: project disclaimer and system metadata
     sys_specs = settings.get_system_specs()
     st.markdown(
         f"""
@@ -200,7 +196,6 @@ with st.sidebar:
 
 
 
-# Header and branding
 header_logo_tag = (
     f'<img src="{LOGO_TAGLINE_WHITE}" class="header-brand-logo" alt="America\'s Navy" />'
     if LOGO_TAGLINE_WHITE
@@ -210,7 +205,7 @@ header_logo_tag = (
 pin_img_tag = (
     f'<img src="{EAGLE_GOLD}" class="header-eagle-pin" alt="Navy Eagle" />'
     if EAGLE_GOLD
-    else '<span style="color:var(--navy-gold); font-size:0.85rem;">⚓</span>'
+    else '<span style="color:var(--navy-gold); font-size:0.85rem;">USN</span>'
 )
 
 st.markdown(
@@ -237,75 +232,6 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
-
-
-# Source citation consolidation and rendering
-def consolidate_sources(sources: list[dict]) -> list[dict]:
-    """Group citations by document and consolidate page numbers, titles, and excerpts."""
-    grouped: dict[str, dict] = {}
-    for src in sources:
-        doc_name = (src.get("source") or "").strip()
-        filename = (src.get("filename") or "").strip()
-        title = (src.get("title") or "").strip()
-        key = filename or doc_name or "document"
-        display_name = doc_name or filename or "Navy Instruction"
-
-        if key not in grouped:
-            grouped[key] = {
-                "name": display_name,
-                "filename": filename,
-                "title": title or display_name,
-                "pages": set(),
-                "excerpts": {},
-            }
-        elif doc_name and grouped[key]["name"] == filename:
-            grouped[key]["name"] = doc_name
-
-        page = src.get("page")
-        excerpt = src.get("excerpt", "")
-        if page is not None:
-            try:
-                p_num = int(page)
-                if p_num > 0:
-                    grouped[key]["pages"].add(p_num)
-                    if excerpt:
-                        existing = grouped[key]["excerpts"].get(p_num, "")
-                        if excerpt not in existing:
-                            grouped[key]["excerpts"][p_num] = (
-                                f"{existing}\n\n...\n\n{excerpt}" if existing else excerpt
-                            )
-            except (ValueError, TypeError):
-                p_str = str(page).strip()
-                if p_str:
-                    grouped[key]["pages"].add(p_str)
-                    if excerpt:
-                        grouped[key]["excerpts"][p_str] = excerpt
-
-    consolidated = []
-    for item in grouped.values():
-        pages = item["pages"]
-        int_pages = sorted([p for p in pages if isinstance(p, int)])
-        str_pages = sorted([str(p) for p in pages if not isinstance(p, int)])
-        all_pages = [str(p) for p in int_pages] + str_pages
-
-        if len(all_pages) == 1:
-            page_text = f"p. {all_pages[0]}"
-        elif len(all_pages) > 1:
-            page_text = f"pp. {', '.join(all_pages)}"
-        else:
-            page_text = ""
-
-        consolidated.append(
-            {
-                "name": item["name"],
-                "filename": item["filename"],
-                "title": item["title"],
-                "pages": int_pages,
-                "page_text": page_text,
-                "excerpts": item["excerpts"],
-            }
-        )
-    return consolidated
 
 
 @st.dialog("Official Policy Reference", width="large")
@@ -342,7 +268,7 @@ def show_policy_dialog(item: dict) -> None:
         f"""
         <div class="dialog-header-card">
             <div class="dialog-header-top">
-                <div class="dialog-doc-title">⚓ {html.escape(title)}</div>
+                <div class="dialog-doc-title">{html.escape(title)}</div>
                 {badge_html}
             </div>
             {instruction_html}
@@ -355,7 +281,6 @@ def show_policy_dialog(item: dict) -> None:
         st.warning("No specific page numbers available for this reference.")
         return
 
-    # If multiple pages are cited, provide a page selector
     if len(pages) > 1:
         selected_page = st.radio(
             "Select cited page to inspect:",
@@ -374,7 +299,7 @@ def show_policy_dialog(item: dict) -> None:
         if pdf_slice_bytes:
             stem = Path(filename).stem
             st.download_button(
-                label=f"⬇ Download Page {selected_page} (PDF)",
+                label=f"Download Page {selected_page} (PDF)",
                 data=pdf_slice_bytes,
                 file_name=f"{stem}_page_{selected_page}.pdf",
                 mime="application/pdf",
@@ -387,20 +312,11 @@ def show_policy_dialog(item: dict) -> None:
 
 def render_footer(scope: str, sources: list[dict], msg_idx: int = 0) -> None:
     """Render the verification scope indicator and cited policy sources with reference link."""
-    # If no sources supported the answer, treat as referred
-    if scope == "in_scope_with_docs" and not sources:
-        scope = "referred"
-
-    labels = {
-        "in_scope_with_docs": ("grounded", "Sourced from Navy Instructions"),
-        "in_scope_no_docs": ("general", "General Knowledge: No Policy Match"),
-        "out_of_scope": ("refused", "Outside Navy Recruiting Scope"),
-        "referred": ("refused", "Recruiter Referral: No Policy Match"),
-    }
-    if scope not in labels:
+    effective_scope = resolve_effective_scope(scope, sources)
+    if effective_scope not in SCOPE_DISPLAY_METADATA:
         return
 
-    cls, text = labels[scope]
+    cls, text = SCOPE_DISPLAY_METADATA[effective_scope]
 
     st.markdown(
         f"""
@@ -413,7 +329,7 @@ def render_footer(scope: str, sources: list[dict], msg_idx: int = 0) -> None:
         unsafe_allow_html=True,
     )
 
-    if scope == "in_scope_with_docs" and sources:
+    if effective_scope == "in_scope_with_docs" and sources:
         consolidated = consolidate_sources(sources)
         for idx, item in enumerate(consolidated):
             page_part = f"&nbsp;·&nbsp;{item['page_text']}" if item["page_text"] else ""
@@ -432,7 +348,6 @@ def render_footer(scope: str, sources: list[dict], msg_idx: int = 0) -> None:
                     show_policy_dialog(item)
 
 
-# User input processing
 new_prompt = st.session_state.pending_question
 st.session_state.pending_question = None
 
@@ -448,37 +363,10 @@ if user_input := st.chat_input(
 ):
     new_prompt = user_input
 
-# Append user prompt to state before rendering
 if new_prompt and not is_busy:
     st.session_state.messages.append({"role": "user", "content": new_prompt})
 
-if st.session_state.get("collapse_sidebar"):
-    st.session_state.collapse_sidebar = False
-    components.html(
-        """
-        <script>
-        (function() {
-            try {
-                if (window.parent.innerWidth < 992) {
-                    const doc = window.parent.document;
-                    const btn = doc.querySelector('[data-testid="stSidebarCollapseButton"] button')
-                             || doc.querySelector('[data-testid="stSidebar"] [data-testid="stSidebarCollapseButton"] button')
-                             || doc.querySelector('button[aria-label="Close sidebar"]')
-                             || doc.querySelector('[data-testid="stBaseButton-headerNoPadding"]');
-                    if (btn) {
-                        btn.click();
-                    }
-                }
-            } catch (e) {}
-        })();
-        </script>
-        """,
-        height=0,
-        width=0,
-    )
 
-
-# Initial briefing card (shown before any user turns)
 if not st.session_state.messages:
     st.markdown(
         """
@@ -498,15 +386,8 @@ if not st.session_state.messages:
     )
 
 
-# Conversation history
-assistant_avatar = (
-    str(ASSETS_DIR / "navy_eagle_gold.png")
-    if (ASSETS_DIR / "navy_eagle_gold.png").exists()
-    else "⚓"
-)
-user_avatar = "👤"
+assistant_avatar = str(_FAVICON_PATH) if _FAVICON_PATH.exists() else None
 
-# Completed conversation pairs
 completed_messages = (
     st.session_state.messages[:-1]
     if (st.session_state.messages and st.session_state.messages[-1].get("role") == "user")
@@ -514,21 +395,54 @@ completed_messages = (
 )
 
 for msg_idx, msg in enumerate(completed_messages):
-    avatar = assistant_avatar if msg["role"] == "assistant" else user_avatar
+    avatar = assistant_avatar if msg["role"] == "assistant" else None
     with st.chat_message(msg["role"], avatar=avatar):
         st.markdown(msg["content"])
         if msg["role"] == "assistant":
             render_footer(msg.get("scope", ""), msg.get("sources", []), msg_idx=msg_idx)
 
-# Active turn execution
+
+def _classify_generation_error(exc: Exception) -> tuple[str, dict | None]:
+    """Categorize API and inference exceptions into user advisory and quota state."""
+    raw_err = str(exc)
+    err_text = raw_err.lower()
+    if any(k in err_text for k in ("resource_exhausted", "429", "quota", "rate limit")):
+        is_daily = any(k in err_text for k in ("per day", "daily"))
+        if is_daily:
+            advisory = (
+                "**System Advisory: Daily Demonstration Quota Limit Reached**\n\n"
+                "This independent demonstration project has reached its daily automated inquiry "
+                "threshold. Inquiries will resume tomorrow, or you can consult with an authorized "
+                "Navy Recruiter for immediate guidance."
+            )
+            return advisory, {"type": "daily", "until": None}
+
+        delay_match = re.search(r"retry in (\d+(?:\.\d+)?)s", raw_err, re.IGNORECASE)
+        cooldown_secs = float(delay_match.group(1)) + 2.0 if delay_match else 45.0
+        wait_display = int(round(cooldown_secs))
+        advisory = (
+            "**System Advisory: Demonstration Quota Limit Reached**\n\n"
+            "This independent demonstration project has temporarily paused automated verifications "
+            f"to comply with rate limits. Please wait {wait_display} seconds and submit your inquiry "
+            "again, or consult with an authorized Navy Recruiter."
+        )
+        return advisory, {"type": "cooldown", "until": time.time() + cooldown_secs}
+
+    advisory = (
+        "**System Advisory: Knowledge Base Temporarily Unavailable**\n\n"
+        "An unexpected processing error occurred while reviewing authoritative Navy Directives. "
+        "Please re-submit your inquiry. If this notice persists, refer to the published Navy Instructions "
+        "catalog or contact an authorized recruiter."
+    )
+    return advisory, None
+
+
 if st.session_state.messages and st.session_state.messages[-1].get("role") == "user":
     current_question = st.session_state.messages[-1]["content"]
 
-    # Active user prompt
-    with st.chat_message("user", avatar=user_avatar):
+    with st.chat_message("user"):
         st.markdown(current_question)
 
-    # Active assistant response generation
     with st.chat_message("assistant", avatar=assistant_avatar):
         st.markdown('<div class="click-shield"></div>', unsafe_allow_html=True)
         with st.spinner("Reviewing Navy policies…"):
@@ -548,42 +462,10 @@ if st.session_state.messages and st.session_state.messages[-1].get("role") == "u
                 sources = result.get("sources", [])
                 scope = result.get("scope", "")
             except Exception as exc:
-                print(f"QUERY ERROR: {type(exc).__name__}: {exc}", flush=True)
-                raw_err = str(exc)
-                err_text = raw_err.lower()
-                if any(k in err_text for k in ("resource_exhausted", "429", "quota", "rate limit")):
-                    is_daily = any(k in err_text for k in ("per day", "daily"))
-                    if is_daily:
-                        st.session_state.quota_state = {"type": "daily", "until": None}
-                        answer = (
-                            "**System Advisory: Daily Demonstration Quota Limit Reached**\n\n"
-                            "This independent demonstration project has reached its daily automated inquiry "
-                            "threshold. Inquiries will resume tomorrow, or you can consult with an authorized "
-                            "Navy Recruiter for immediate guidance."
-                        )
-                    else:
-                        delay_match = re.search(r"retry in (\d+(?:\.\d+)?)s", raw_err, re.IGNORECASE)
-                        cooldown_secs = (
-                            float(delay_match.group(1)) + 2.0 if delay_match else 45.0
-                        )
-                        st.session_state.quota_state = {
-                            "type": "cooldown",
-                            "until": time.time() + cooldown_secs,
-                        }
-                        wait_display = int(round(cooldown_secs))
-                        answer = (
-                            "**System Advisory: Demonstration Quota Limit Reached**\n\n"
-                            "This independent demonstration project has temporarily paused automated verifications "
-                            f"to comply with rate limits. Please wait {wait_display} seconds and submit your inquiry "
-                            "again, or consult with an authorized Navy Recruiter."
-                        )
-                else:
-                    answer = (
-                        "**System Advisory: Knowledge Base Temporarily Unavailable**\n\n"
-                        "An unexpected processing error occurred while reviewing authoritative Navy Directives. "
-                        "Please re-submit your inquiry. If this notice persists, refer to the published Navy Instructions "
-                        "catalog or contact an authorized recruiter."
-                    )
+                logger.exception("Inference failed for question: %s", current_question)
+                answer, quota_update = _classify_generation_error(exc)
+                if quota_update is not None:
+                    st.session_state.quota_state = quota_update
                 sources = []
                 scope = "error"
             finally:

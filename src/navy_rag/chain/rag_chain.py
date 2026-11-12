@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 
 from langchain_core.documents import Document
 from langchain_core.output_parsers import StrOutputParser
@@ -68,6 +68,93 @@ def _consolidate_docs_and_sources(
         )
 
     return consolidated_docs, unique_sources
+
+
+SCOPE_DISPLAY_METADATA: dict[str, tuple[str, str]] = {
+    "in_scope_with_docs": ("grounded", "Sourced from Navy Instructions"),
+    "in_scope_no_docs": ("general", "General Knowledge: No Policy Match"),
+    "out_of_scope": ("refused", "Outside Navy Recruiting Scope"),
+    "referred": ("refused", "Recruiter Referral: No Policy Match"),
+}
+
+
+def resolve_effective_scope(scope: str, sources: Sequence[dict]) -> str:
+    """Downgrade grounded scope to recruiter referral when no citations remain."""
+    if scope == "in_scope_with_docs" and not sources:
+        return "referred"
+    return scope
+
+
+def _record_source_page(entry: dict, page: object, excerpt: str) -> None:
+    if page is None:
+        return
+    try:
+        page_num = int(str(page))
+        if page_num > 0:
+            entry["pages"].add(page_num)
+            if excerpt:
+                existing = entry["excerpts"].get(page_num, "")
+                if excerpt not in existing:
+                    entry["excerpts"][page_num] = (
+                        f"{existing}\n\n...\n\n{excerpt}" if existing else excerpt
+                    )
+    except (ValueError, TypeError):
+        page_str = str(page).strip()
+        if page_str:
+            entry["pages"].add(page_str)
+            if excerpt:
+                entry["excerpts"][page_str] = excerpt
+
+
+def _format_page_list(pages: set[int | str]) -> tuple[list[int], str]:
+    int_pages = sorted(p for p in pages if isinstance(p, int))
+    str_pages = sorted(str(p) for p in pages if not isinstance(p, int))
+    all_pages = [str(p) for p in int_pages] + str_pages
+
+    if len(all_pages) == 1:
+        return int_pages, f"p. {all_pages[0]}"
+    if len(all_pages) > 1:
+        return int_pages, f"pp. {', '.join(all_pages)}"
+    return int_pages, ""
+
+
+def consolidate_sources(sources: list[dict]) -> list[dict]:
+    """Group citations by document and format consolidated page references."""
+    grouped: dict[str, dict] = {}
+    for src in sources:
+        doc_name = (src.get("source") or "").strip()
+        filename = (src.get("filename") or "").strip()
+        title = (src.get("title") or "").strip()
+        key = filename or doc_name or "document"
+        display_name = doc_name or filename or "Navy Instruction"
+
+        if key not in grouped:
+            grouped[key] = {
+                "name": display_name,
+                "filename": filename,
+                "title": title or display_name,
+                "pages": set(),
+                "excerpts": {},
+            }
+        elif doc_name and grouped[key]["name"] == filename:
+            grouped[key]["name"] = doc_name
+
+        _record_source_page(grouped[key], src.get("page"), src.get("excerpt", ""))
+
+    consolidated: list[dict] = []
+    for item in grouped.values():
+        int_pages, page_text = _format_page_list(item["pages"])
+        consolidated.append(
+            {
+                "name": item["name"],
+                "filename": item["filename"],
+                "title": item["title"],
+                "pages": int_pages,
+                "page_text": page_text,
+                "excerpts": item["excerpts"],
+            }
+        )
+    return consolidated
 
 
 def _format_context(docs: list[Document]) -> str:

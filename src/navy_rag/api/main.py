@@ -1,4 +1,4 @@
-"""FastAPI application exposing chat, health check, and administrative routes."""
+"""FastAPI application exposing read-only chat and health check routes."""
 
 from __future__ import annotations
 
@@ -14,10 +14,7 @@ from navy_rag.api.models import (
     ChatRequest,
     ChatResponse,
     HealthResponse,
-    IngestResponse,
     SourceDocument,
-    SyncRequest,
-    SyncResponse,
 )
 from navy_rag.chain.graph import run_graph
 from navy_rag.config import settings, validate_settings
@@ -32,6 +29,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     yield
 
 
+# Corpus ingestion and policy sync are intentionally CLI/CI-only (navy-rag ingest/sync)
+# so state-mutating operations are not exposed over unauthenticated HTTP endpoints.
 app = FastAPI(
     title="Navy RAG API",
     description=(
@@ -88,54 +87,4 @@ def chat(request: ChatRequest) -> ChatResponse | StreamingResponse:
         answer=result["answer"],
         scope=result["scope"],
         sources=[SourceDocument(**s) for s in result.get("sources", [])],
-    )
-
-
-# Synchronous handler to offload blocking PDF loading and embedding off the event loop.
-@app.post("/api/ingest", response_model=IngestResponse, tags=["admin"])
-def ingest() -> IngestResponse:
-    """Trigger manual re-indexing of documents in the data directory."""
-    from navy_rag.ingestion.chunker import chunk_documents
-    from navy_rag.ingestion.embedder import embed_and_store
-    from navy_rag.ingestion.loader import load_all
-
-    docs = load_all()
-    if not docs:
-        return IngestResponse(chunks_stored=0, message="No documents found in data directory.")
-
-    chunks = chunk_documents(docs)
-    stored = embed_and_store(chunks)
-    return IngestResponse(
-        chunks_stored=stored,
-        message=f"Ingestion complete. {stored} chunk(s) stored in '{settings.chroma_collection}'.",
-    )
-
-
-# Synchronous handler to offload blocking upstream HTTP probing and indexing off the event loop.
-@app.post("/api/sync", response_model=SyncResponse, tags=["admin"])
-def sync(request: SyncRequest | None = None) -> SyncResponse:
-    """Probe upstream directives by cadence and differentially re-index changed PDFs."""
-    from navy_rag.ingestion.sync import run_policy_sync
-
-    req = request or SyncRequest()
-    report = run_policy_sync(
-        include_crawlers=req.include_crawlers,
-        respect_cadence=req.respect_cadence,
-        cadence_filter=req.cadence_filter,
-        dry_run=req.dry_run,
-        force=req.force,
-    )
-    return SyncResponse(
-        checked_count=report.checked_count,
-        downloaded_docs=report.downloaded_docs,
-        updated_docs=report.updated_docs,
-        skipped_docs=report.skipped_docs,
-        deferred_by_cadence=report.deferred_by_cadence,
-        failed_docs=report.failed_docs,
-        chunks_reindexed=report.chunks_reindexed,
-        message=(
-            f"Sync complete: {len(report.updated_docs)} updated, "
-            f"{len(report.downloaded_docs)} downloaded, "
-            f"{report.chunks_reindexed} chunk(s) re-indexed."
-        ),
     )

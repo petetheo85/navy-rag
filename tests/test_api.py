@@ -16,7 +16,7 @@ from langchain_core.documents import Document
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableLambda
 
-from navy_rag.api.main import app, chat, ingest, sync
+from navy_rag.api.main import app, chat
 from navy_rag.chain.prompts import RECRUITER_REFERRAL_MESSAGE
 
 
@@ -71,10 +71,13 @@ class TestHealthAndHandlerSignatures:
         assert "llm_provider" in body
         assert "collection" in body
 
-    def test_blocking_endpoints_are_sync_functions(self) -> None:
+    def test_chat_endpoint_is_sync_function(self) -> None:
         assert not inspect.iscoroutinefunction(chat)
-        assert not inspect.iscoroutinefunction(ingest)
-        assert not inspect.iscoroutinefunction(sync)
+
+    def test_admin_routes_are_not_exposed(self) -> None:
+        with _api_client() as client:
+            assert client.post("/api/ingest").status_code == 404
+            assert client.post("/api/sync").status_code == 404
 
 
 class TestChatStreamingGuardrailParity:

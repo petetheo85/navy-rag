@@ -4,14 +4,14 @@ FROM python:3.11-slim AS builder
 WORKDIR /app
 
 # Install build dependencies for C-extensions
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
 # Install python dependencies into an isolated virtual environment
 COPY pyproject.toml ./
 
-# Install python dependencies into an isolated virtual environment
 RUN python -m venv /opt/venv && \
     /opt/venv/bin/pip install --no-cache-dir --upgrade pip && \
     mkdir -p src/navy_rag && touch src/navy_rag/__init__.py && \
@@ -27,30 +27,29 @@ FROM python:3.11-slim AS runner
 WORKDIR /app
 
 # Install minimal runtime utilities (curl for container healthchecks)
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy prebuilt virtual environment
-COPY --from=builder /opt/venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 ENV PYTHONUNBUFFERED=1
 ENV PORT=1775
 
-# Run container as non-root user
-RUN groupadd -r appuser && useradd -r -g appuser -d /app appuser
+# Create non-root user and writable logs directory before copying large data layers
+RUN groupadd -r appuser && useradd -r -g appuser -d /app appuser && \
+    mkdir -p logs && chown -R appuser:appuser /app
 
-# Copy static vector database and authoritative directives
-COPY data/manifests/ data/manifests/
-COPY data/raw/ data/raw/
-COPY chroma_db/ chroma_db/
+# Copy static corpus data before /opt/venv and use --chown so code-only edits
+# reuse the ~504 MB corpus layers instead of invalidating or duplicating them.
+COPY --chown=appuser:appuser data/manifests/ data/manifests/
+COPY --chown=appuser:appuser data/raw/ data/raw/
+COPY --chown=appuser:appuser chroma_db/ chroma_db/
+COPY --chown=appuser:appuser assets/ assets/
 
-# Copy application assets and Streamlit entrypoint
-COPY assets/ assets/
-COPY app.py ./
-
-# Ensure runtime directories exist and have correct permissions
-RUN mkdir -p logs && chown -R appuser:appuser /app
+# Copy prebuilt virtual environment and Streamlit entrypoint last
+COPY --from=builder --chown=appuser:appuser /opt/venv /opt/venv
+COPY --chown=appuser:appuser app.py ./
 
 USER appuser
 

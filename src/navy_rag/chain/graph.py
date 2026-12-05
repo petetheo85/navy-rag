@@ -103,7 +103,11 @@ def generate_grounded(state: RAGState) -> dict:
         docs=state.get("retrieved_docs"),
     )
     if not result["sources"]:
-        logger.info("No sources cited from context; routing to recruiter referral")
+        logger.info(
+            "No verified citations in model response (%d retrieved source(s)); "
+            "routing to recruiter referral",
+            len(result.get("retrieved_sources", [])),
+        )
         return {
             "answer": RECRUITER_REFERRAL_MESSAGE,
             "sources": [],

@@ -182,7 +182,7 @@ def _filter_sources_and_clean_answer(
     cited_text = ""
     is_none = False
 
-    sources_used_match = re.search(r"\n*SOURCES_USED:\s*(.+)$", answer, re.IGNORECASE)
+    sources_used_match = re.search(r"\n*SOURCES_USED:[ \t]*(.*)$", answer, re.IGNORECASE)
     if sources_used_match:
         cited_text = sources_used_match.group(1).strip()
         answer = answer[: sources_used_match.start()].strip()
@@ -236,14 +236,28 @@ def _filter_sources_and_clean_answer(
             cited_doc_nums.add(int(doc_num_str))
 
         if cited_doc_nums:
+            invalid_doc_nums = sorted(n for n in cited_doc_nums if n < 1 or n > len(sources))
+            if invalid_doc_nums:
+                logger.warning(
+                    "Ignoring out-of-range DOC citation(s) %s (available: 1..%d)",
+                    invalid_doc_nums,
+                    len(sources),
+                )
             filtered_by_doc = [
                 s for idx, s in enumerate(sources, start=1) if idx in cited_doc_nums
             ]
-            if filtered_by_doc:
-                return answer, filtered_by_doc
+            # Explicit DOC-N citations must not fall through to page-number parsing;
+            # otherwise an invalid tag like DOC-99 could falsely match page 99.
+            return answer, filtered_by_doc
 
         page_matches = re.findall(r"(?:pp?\.?|pages?)\s*([0-9,\s\-–]+)", cited_text, re.IGNORECASE)
-        sections = page_matches if page_matches else [cited_text]
+        # Only parse bare numbers when the citation contains digits/separators alone;
+        # directive identifiers (e.g., MILPERSMAN 1133-020) would otherwise collide with pages.
+        sections = (
+            page_matches
+            if page_matches
+            else ([cited_text] if re.fullmatch(r"[\d,\s\-–]+", cited_text) else [])
+        )
         for sec in sections:
             for start_str, end_str in re.findall(r"\b(\d+)\s*[-–]\s*(\d+)\b", sec):
                 start, end = int(start_str), int(end_str)
@@ -253,11 +267,11 @@ def _filter_sources_and_clean_answer(
                 cited_pages.add(int(num_str))
 
     if cited_pages:
-        filtered = [s for s in sources if s.get("page") in cited_pages]
-        if filtered:
-            return answer, filtered
+        return answer, [s for s in sources if s.get("page") in cited_pages]
 
-    return answer, sources
+    # Fail closed: retrieved context is not verified evidence; absent or unresolvable
+    # citations must yield no sources so the graph routes to recruiter referral.
+    return answer, []
 
 
 def invoke_rag(
@@ -291,6 +305,7 @@ def invoke_rag(
     return {
         "answer": clean_answer,
         "sources": filtered_sources,
+        "retrieved_sources": unique_sources,
         "has_context": bool(retrieved_docs),
     }
 

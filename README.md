@@ -54,12 +54,12 @@ Two occupational manuals (`NAVPERS 18068F` Volumes I and II) make up 50% of the 
 - **Directive Diversity Cap:** Restricts the top-3 results to distinct directives and caps total chunks per directive at 3.
 - **Lexicon Expansion:** Expands Navy acronyms and designators (e.g., `RE-3`, `MEPS`, `PRT`, `CWT`, `BUMED`) into full directive terminology prior to retrieval.
 
-Evaluated against `data/evals/golden_dataset.yaml` (50 verified queries across enlistment standards, medical waivers, tattoos, PRT, ASVAB, and security clearances):
+Evaluated on `data/evals/golden_dataset.yaml` (50 queries) against the checked-in 12,424-chunk corpus (`k=6`, Hybrid RRF 60/40). Metrics report document-level retrieval any-hit rate (`Hit@K`, fraction of queries with at least one expected directive in the top K) and `MRR`, not answer correctness:
 
 | Metric | Dense MMR | Hybrid RRF |
 |---|---|---|
-| **Recall@3** | 86.0% | **100.0%** |
-| **Recall@5** | 92.0% | **100.0%** |
+| **Hit@3 (any-hit)** | 86.0% | **100.0%** |
+| **Hit@5 (any-hit)** | 92.0% | **100.0%** |
 | **MRR** | 0.860 | **0.933** |
 
 ### Differential Policy Synchronization
@@ -114,7 +114,7 @@ The test suite verifies fail-closed citation parsing and graph routing, FastAPI 
 
 - **Buffered API streaming:** `POST /api/chat` with `stream=true` runs the full LangGraph pipeline and citation verification before writing the response; token-level streaming with structured SSE citation events is not implemented.
 - **Local CORS configuration:** FastAPI binds to `127.0.0.1` for local development with wildcard CORS (`*`); restrict `allow_origins` before exposing FastAPI directly behind a reverse proxy.
-- **Retrieval-only CI gate:** `navy-rag eval --enforce-gate` enforces retrieval `Recall@3`, `Recall@5`, `MRR`, and zero retrieval errors; automated answer faithfulness and citation-precision scoring are not yet gated in CI.
+- **Retrieval-only CI gate:** `navy-rag eval --enforce-gate` enforces document-level `Hit@3`, `Hit@5`, `MRR`, and zero retrieval errors; automated answer faithfulness and citation-precision scoring are not yet gated in CI.
 - **CLI-only administration:** Ingestion and policy synchronization run exclusively via the CLI and GitHub Actions (`navy-rag ingest`, `navy-rag sync`) with no HTTP admin endpoints.
 - **PySpark smoke test dependency:** `tests/test_spark.py` requires a local Java Runtime (`JDK`); run `pytest tests/ --ignore=tests/test_spark.py` in environments without Java.
 

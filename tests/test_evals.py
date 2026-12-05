@@ -163,14 +163,35 @@ class TestEvaluatorExecution:
 
         summary = evaluate_retriever(mock_retriever, [q1, q2], max_k=5)
         assert summary.total_queries == 2
-        assert summary.overall_recall_at_3 == 0.5
-        assert summary.overall_recall_at_5 == 0.5
+        assert summary.overall_hit_rate_at_3 == 0.5
+        assert summary.overall_hit_rate_at_5 == 0.5
         assert summary.overall_mrr == 0.5
         assert "cat1" in summary.category_metrics
 
         report = format_benchmark_report(summary)
         assert "NAVY RAG BENCHMARK EVALUATION REPORT" in report
+        assert "Hit@3" in report
         assert "cat1" in report
+
+    def test_evaluate_query_any_hit_with_multiple_expected_docs(self):
+        q = BenchmarkQuery(
+            id="QMULTI",
+            category="medical",
+            query="sample query",
+            expected_doc_ids=["dodi_6130_03_v1", "manmed_ch15"],
+            ground_truth_answer="answer",
+            key_facts=["fact"],
+        )
+        mock_retriever = MagicMock()
+        mock_retriever.invoke.return_value = [
+            Document(page_content="c1", metadata={"doc_id": "dodi_6130_03_v1"}),
+            Document(page_content="c2", metadata={"doc_id": "unrelated"}),
+        ]
+
+        summary = evaluate_retriever(mock_retriever, [q], max_k=5)
+        assert summary.query_results[0].hit_at_3 is True
+        assert summary.overall_hit_rate_at_3 == 1.0
+        assert summary.overall_hit_rate_at_5 == 1.0
 
     def test_evaluate_query_records_retrieval_exception(self):
         q = BenchmarkQuery(
@@ -215,7 +236,7 @@ class TestEvaluatorExecution:
 
         summary = evaluate_retriever(mock_retriever, [q1, q2], max_k=5)
         assert summary.error_count == 1
-        assert summary.overall_recall_at_5 == 0.5
+        assert summary.overall_hit_rate_at_5 == 0.5
 
         report = format_benchmark_report(summary)
         assert "Retrieval Errors:        1" in report
@@ -225,8 +246,8 @@ class TestEvaluatorExecution:
 class TestEvaluationGate:
     def _thresholds(self) -> EvalGateThresholds:
         return EvalGateThresholds(
-            min_recall_at_3=0.85,
-            min_recall_at_5=0.90,
+            min_hit_rate_at_3=0.85,
+            min_hit_rate_at_5=0.90,
             min_mrr=0.80,
             max_errors=0,
         )
@@ -234,8 +255,8 @@ class TestEvaluationGate:
     def test_check_eval_gate_passes_when_thresholds_met(self):
         summary = BenchmarkSummary(
             total_queries=10,
-            overall_recall_at_3=0.90,
-            overall_recall_at_5=1.00,
+            overall_hit_rate_at_3=0.90,
+            overall_hit_rate_at_5=1.00,
             overall_mrr=0.92,
             error_count=0,
             category_metrics={},
@@ -248,8 +269,8 @@ class TestEvaluationGate:
     def test_check_eval_gate_fails_on_poor_retrieval(self):
         summary = BenchmarkSummary(
             total_queries=10,
-            overall_recall_at_3=0.0,
-            overall_recall_at_5=0.0,
+            overall_hit_rate_at_3=0.0,
+            overall_hit_rate_at_5=0.0,
             overall_mrr=0.0,
             error_count=0,
             category_metrics={},
@@ -258,15 +279,15 @@ class TestEvaluationGate:
         gate = check_eval_gate(summary, self._thresholds())
         assert gate.passed is False
         joined = " | ".join(gate.failures)
-        assert "Recall@3" in joined
-        assert "Recall@5" in joined
+        assert "Hit@3" in joined
+        assert "Hit@5" in joined
         assert "MRR" in joined
 
-    def test_check_eval_gate_fails_on_retrieval_errors_despite_high_recall(self):
+    def test_check_eval_gate_fails_on_retrieval_errors_despite_high_hit_rate(self):
         summary = BenchmarkSummary(
             total_queries=10,
-            overall_recall_at_3=0.90,
-            overall_recall_at_5=0.90,
+            overall_hit_rate_at_3=0.90,
+            overall_hit_rate_at_5=0.90,
             overall_mrr=0.90,
             error_count=1,
             category_metrics={},
@@ -279,8 +300,8 @@ class TestEvaluationGate:
     def test_check_eval_gate_fails_closed_on_zero_queries(self):
         summary = BenchmarkSummary(
             total_queries=0,
-            overall_recall_at_3=0.0,
-            overall_recall_at_5=0.0,
+            overall_hit_rate_at_3=0.0,
+            overall_hit_rate_at_5=0.0,
             overall_mrr=0.0,
             error_count=0,
             category_metrics={},
@@ -363,7 +384,7 @@ class TestEvalCLI:
             patch("navy_rag.cli.eval.validate_settings"),
             patch("navy_rag.cli.eval.get_retriever", return_value=bad_retriever),
         ):
-            code = main(["eval", "--min-recall-at-5", "0.90"])
+            code = main(["eval", "--min-hit-rate-at-5", "0.90"])
 
         assert code == 1
 

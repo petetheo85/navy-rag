@@ -37,8 +37,8 @@ class CategoryMetrics(BaseModel):
 
     category: str
     total_queries: int
-    recall_at_3: float
-    recall_at_5: float
+    hit_rate_at_3: float
+    hit_rate_at_5: float
     mrr: float
 
 
@@ -46,8 +46,8 @@ class BenchmarkSummary(BaseModel):
     """Comprehensive evaluation summary across the benchmark dataset."""
 
     total_queries: int
-    overall_recall_at_3: float
-    overall_recall_at_5: float
+    overall_hit_rate_at_3: float
+    overall_hit_rate_at_5: float
     overall_mrr: float
     error_count: int = 0
     category_metrics: dict[str, CategoryMetrics]
@@ -57,8 +57,8 @@ class BenchmarkSummary(BaseModel):
 class EvalGateThresholds(BaseModel):
     """Minimum quality and error tolerances required to pass the evaluation gate."""
 
-    min_recall_at_3: float = Field(ge=0.0, le=1.0)
-    min_recall_at_5: float = Field(ge=0.0, le=1.0)
+    min_hit_rate_at_3: float = Field(ge=0.0, le=1.0)
+    min_hit_rate_at_5: float = Field(ge=0.0, le=1.0)
     min_mrr: float = Field(ge=0.0, le=1.0)
     max_errors: int = Field(default=0, ge=0)
 

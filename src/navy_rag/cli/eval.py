@@ -42,21 +42,21 @@ def execute(args: argparse.Namespace) -> int:
     # Explicit threshold overrides imply enforcement so callers cannot silently no-op flags.
     enforce_gate = bool(args.enforce_gate) or any(
         v is not None
-        for v in (args.min_recall_at_3, args.min_recall_at_5, args.min_mrr, args.max_errors)
+        for v in (args.min_hit_rate_at_3, args.min_hit_rate_at_5, args.min_mrr, args.max_errors)
     )
     thresholds: EvalGateThresholds | None = None
     if enforce_gate:
         try:
             thresholds = EvalGateThresholds(
-                min_recall_at_3=(
-                    args.min_recall_at_3
-                    if args.min_recall_at_3 is not None
-                    else settings.eval_min_recall_at_3
+                min_hit_rate_at_3=(
+                    args.min_hit_rate_at_3
+                    if args.min_hit_rate_at_3 is not None
+                    else settings.eval_min_hit_rate_at_3
                 ),
-                min_recall_at_5=(
-                    args.min_recall_at_5
-                    if args.min_recall_at_5 is not None
-                    else settings.eval_min_recall_at_5
+                min_hit_rate_at_5=(
+                    args.min_hit_rate_at_5
+                    if args.min_hit_rate_at_5 is not None
+                    else settings.eval_min_hit_rate_at_5
                 ),
                 min_mrr=args.min_mrr if args.min_mrr is not None else settings.eval_min_mrr,
                 max_errors=(
@@ -103,7 +103,7 @@ def register_subcommand(subparsers: argparse._SubParsersAction) -> None:
     parser = subparsers.add_parser(
         "eval",
         help="Run quantitative retrieval benchmarks against the golden dataset",
-        description="Evaluate retriever accuracy (Recall@K, MRR) against verified ground truth.",
+        description="Evaluate document-level retrieval (Hit@K, MRR) against verified ground truth.",
     )
     parser.add_argument(
         "--dataset",
@@ -143,16 +143,20 @@ def register_subcommand(subparsers: argparse._SubParsersAction) -> None:
         help="Exit nonzero if metrics fall below thresholds or retrieval errors exceed max",
     )
     parser.add_argument(
-        "--min-recall-at-3",
+        "--min-hit-rate-at-3",
         type=float,
         default=None,
-        help=f"Minimum Recall@3 required by gate (default: {settings.eval_min_recall_at_3})",
+        help=(
+            f"Minimum document Hit@3 required by gate (default: {settings.eval_min_hit_rate_at_3})"
+        ),
     )
     parser.add_argument(
-        "--min-recall-at-5",
+        "--min-hit-rate-at-5",
         type=float,
         default=None,
-        help=f"Minimum Recall@5 required by gate (default: {settings.eval_min_recall_at_5})",
+        help=(
+            f"Minimum document Hit@5 required by gate (default: {settings.eval_min_hit_rate_at_5})"
+        ),
     )
     parser.add_argument(
         "--min-mrr",

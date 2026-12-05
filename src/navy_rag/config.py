@@ -131,8 +131,8 @@ class Settings(BaseSettings):
     citation_mode: str = "DOC-ID"
 
     # Evaluation gate thresholds
-    eval_min_recall_at_3: float = Field(default=0.85, ge=0.0, le=1.0)
-    eval_min_recall_at_5: float = Field(default=0.90, ge=0.0, le=1.0)
+    eval_min_hit_rate_at_3: float = Field(default=0.85, ge=0.0, le=1.0)
+    eval_min_hit_rate_at_5: float = Field(default=0.90, ge=0.0, le=1.0)
     eval_min_mrr: float = Field(default=0.80, ge=0.0, le=1.0)
     eval_max_errors: int = Field(default=0, ge=0)
 

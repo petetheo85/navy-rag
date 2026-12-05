@@ -132,37 +132,39 @@ def evaluate_retriever(
     if total == 0:
         return BenchmarkSummary(
             total_queries=0,
-            overall_recall_at_3=0.0,
-            overall_recall_at_5=0.0,
+            overall_hit_rate_at_3=0.0,
+            overall_hit_rate_at_5=0.0,
             overall_mrr=0.0,
             error_count=0,
             category_metrics={},
             query_results=[],
         )
 
-    overall_recall_3 = sum(1 for r in results if r.hit_at_3) / total
-    overall_recall_5 = sum(1 for r in results if r.hit_at_5) / total
+    # hit_rate_at_k measures document-level any-hit success@K because benchmark queries
+    # may list multiple alternative authoritative directives (e.g., DoDI or MANMED).
+    overall_hit_rate_3 = sum(1 for r in results if r.hit_at_3) / total
+    overall_hit_rate_5 = sum(1 for r in results if r.hit_at_5) / total
     overall_mrr = sum(r.reciprocal_rank for r in results) / total
     error_count = sum(1 for r in results if r.error is not None)
 
     category_metrics: dict[str, CategoryMetrics] = {}
     for cat_name, cat_results in category_map.items():
         cat_total = len(cat_results)
-        c_rec_3 = sum(1 for r in cat_results if r.hit_at_3) / cat_total
-        c_rec_5 = sum(1 for r in cat_results if r.hit_at_5) / cat_total
+        c_hit_3 = sum(1 for r in cat_results if r.hit_at_3) / cat_total
+        c_hit_5 = sum(1 for r in cat_results if r.hit_at_5) / cat_total
         c_mrr = sum(r.reciprocal_rank for r in cat_results) / cat_total
         category_metrics[cat_name] = CategoryMetrics(
             category=cat_name,
             total_queries=cat_total,
-            recall_at_3=c_rec_3,
-            recall_at_5=c_rec_5,
+            hit_rate_at_3=c_hit_3,
+            hit_rate_at_5=c_hit_5,
             mrr=c_mrr,
         )
 
     return BenchmarkSummary(
         total_queries=total,
-        overall_recall_at_3=overall_recall_3,
-        overall_recall_at_5=overall_recall_5,
+        overall_hit_rate_at_3=overall_hit_rate_3,
+        overall_hit_rate_at_5=overall_hit_rate_5,
         overall_mrr=overall_mrr,
         error_count=error_count,
         category_metrics=category_metrics,
@@ -183,15 +185,15 @@ def check_eval_gate(
             failures.append(
                 f"Retrieval errors {summary.error_count} exceeded maximum {thresholds.max_errors}"
             )
-        if summary.overall_recall_at_3 < thresholds.min_recall_at_3:
+        if summary.overall_hit_rate_at_3 < thresholds.min_hit_rate_at_3:
             failures.append(
-                f"Recall@3 {summary.overall_recall_at_3:.3f} below minimum "
-                f"{thresholds.min_recall_at_3:.3f}"
+                f"Hit@3 {summary.overall_hit_rate_at_3:.3f} below minimum "
+                f"{thresholds.min_hit_rate_at_3:.3f}"
             )
-        if summary.overall_recall_at_5 < thresholds.min_recall_at_5:
+        if summary.overall_hit_rate_at_5 < thresholds.min_hit_rate_at_5:
             failures.append(
-                f"Recall@5 {summary.overall_recall_at_5:.3f} below minimum "
-                f"{thresholds.min_recall_at_5:.3f}"
+                f"Hit@5 {summary.overall_hit_rate_at_5:.3f} below minimum "
+                f"{thresholds.min_hit_rate_at_5:.3f}"
             )
         if summary.overall_mrr < thresholds.min_mrr:
             failures.append(
@@ -209,19 +211,21 @@ def format_benchmark_report(summary: BenchmarkSummary) -> str:
     """Format evaluation summary into an authentic ASCII/Markdown report table."""
     lines: list[str] = [
         "NAVY RAG BENCHMARK EVALUATION REPORT",
+        "Metric scope: document-level retrieval hit rate (any-hit) and MRR; "
+        "does not score answer correctness.",
         f"Total Queries Evaluated: {summary.total_queries}",
-        f"Overall Recall@3:        {summary.overall_recall_at_3 * 100:.1f}%",
-        f"Overall Recall@5:        {summary.overall_recall_at_5 * 100:.1f}%",
+        f"Overall Hit@3 (any-hit): {summary.overall_hit_rate_at_3 * 100:.1f}%",
+        f"Overall Hit@5 (any-hit): {summary.overall_hit_rate_at_5 * 100:.1f}%",
         f"Overall MRR:             {summary.overall_mrr:.3f}",
         f"Retrieval Errors:        {summary.error_count}",
-        f"{'Category':<26} | {'Count':<5} | {'Recall@3':<8} | {'Recall@5':<8} | {'MRR':<5}",
+        f"{'Category':<26} | {'Count':<5} | {'Hit@3':<8} | {'Hit@5':<8} | {'MRR':<5}",
     ]
 
     for cat, m in sorted(summary.category_metrics.items()):
-        rec3_str = f"{m.recall_at_3 * 100:>7.1f}%"
-        rec5_str = f"{m.recall_at_5 * 100:>7.1f}%"
+        hit3_str = f"{m.hit_rate_at_3 * 100:>7.1f}%"
+        hit5_str = f"{m.hit_rate_at_5 * 100:>7.1f}%"
         lines.append(
-            f"{cat:<26} | {m.total_queries:<5} | {rec3_str} | {rec5_str} | {m.mrr:>5.3f}"
+            f"{cat:<26} | {m.total_queries:<5} | {hit3_str} | {hit5_str} | {m.mrr:>5.3f}"
         )
 
     errored = [r for r in summary.query_results if r.error]

@@ -102,4 +102,24 @@ def test_validate_settings_accepts_valid_key() -> None:
     validate_settings(valid_settings)
 
 
+def test_ci_workflow_runs_credential_free_on_push_and_pr() -> None:
+    from pathlib import Path
+
+    import yaml
+
+    ci_path = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
+    raw_text = ci_path.read_text(encoding="utf-8")
+    assert "secrets." not in raw_text
+
+    workflow = yaml.safe_load(raw_text)
+    triggers = workflow.get("on") or workflow.get(True)
+    assert "push" in triggers
+    assert "pull_request" in triggers
+
+    steps = workflow["jobs"]["lint-and-test"]["steps"]
+    commands = "\n".join(step.get("run", "") for step in steps)
+    assert "ruff check" in commands
+    assert "pytest tests/" in commands
+
+
 

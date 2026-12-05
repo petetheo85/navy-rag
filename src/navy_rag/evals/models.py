@@ -29,6 +29,7 @@ class QueryEvalResult(BaseModel):
     hit_at_3: bool
     hit_at_5: bool
     reciprocal_rank: float
+    error: str | None = None
 
 
 class CategoryMetrics(BaseModel):
@@ -48,5 +49,23 @@ class BenchmarkSummary(BaseModel):
     overall_recall_at_3: float
     overall_recall_at_5: float
     overall_mrr: float
+    error_count: int = 0
     category_metrics: dict[str, CategoryMetrics]
     query_results: list[QueryEvalResult]
+
+
+class EvalGateThresholds(BaseModel):
+    """Minimum quality and error tolerances required to pass the evaluation gate."""
+
+    min_recall_at_3: float = Field(ge=0.0, le=1.0)
+    min_recall_at_5: float = Field(ge=0.0, le=1.0)
+    min_mrr: float = Field(ge=0.0, le=1.0)
+    max_errors: int = Field(default=0, ge=0)
+
+
+class EvalGateResult(BaseModel):
+    """Outcome of checking a benchmark summary against gate thresholds."""
+
+    passed: bool
+    thresholds: EvalGateThresholds
+    failures: list[str] = Field(default_factory=list)

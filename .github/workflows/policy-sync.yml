@@ -138,7 +138,7 @@ jobs:
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
         run: |
           pytest tests/
-          navy-rag eval --method hybrid
+          navy-rag eval --method hybrid --enforce-gate
 
       - name: Persist Updated Corpus and Vector Index to GCS
         if: >-

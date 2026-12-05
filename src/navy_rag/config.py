@@ -130,6 +130,12 @@ class Settings(BaseSettings):
     query_expansion_enabled: bool = True
     citation_mode: str = "DOC-ID"
 
+    # Evaluation gate thresholds
+    eval_min_recall_at_3: float = Field(default=0.85, ge=0.0, le=1.0)
+    eval_min_recall_at_5: float = Field(default=0.90, ge=0.0, le=1.0)
+    eval_min_mrr: float = Field(default=0.80, ge=0.0, le=1.0)
+    eval_max_errors: int = Field(default=0, ge=0)
+
     # Ingestion chunking
     chunk_size: int = Field(default=1000, gt=0)
     chunk_overlap: int = Field(default=150, ge=0)

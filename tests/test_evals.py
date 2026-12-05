@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
+import yaml
 from langchain_core.documents import Document
+from langchain_core.runnables import RunnableLambda
 
-from navy_rag.cli.main import build_parser
+from navy_rag.cli.main import build_parser, main
 from navy_rag.evals.evaluator import (
+    check_eval_gate,
     evaluate_query,
     evaluate_retriever,
     format_benchmark_report,
     is_document_match,
     load_benchmark_dataset,
 )
-from navy_rag.evals.models import BenchmarkQuery
+from navy_rag.evals.models import BenchmarkQuery, BenchmarkSummary, EvalGateThresholds
 
 
 class TestEvaluationDataset:
@@ -168,6 +172,124 @@ class TestEvaluatorExecution:
         assert "NAVY RAG BENCHMARK EVALUATION REPORT" in report
         assert "cat1" in report
 
+    def test_evaluate_query_records_retrieval_exception(self):
+        q = BenchmarkQuery(
+            id="QERR",
+            category="medical",
+            query="sample query",
+            expected_doc_ids=["target_doc"],
+            ground_truth_answer="answer",
+            key_facts=["fact"],
+        )
+        failing_retriever = MagicMock()
+        failing_retriever.invoke.side_effect = RuntimeError("chroma down")
+
+        result = evaluate_query(q, failing_retriever, max_k=5)
+        assert result.error == "RuntimeError: chroma down"
+        assert result.hit_at_3 is False
+        assert result.hit_at_5 is False
+        assert result.reciprocal_rank == 0.0
+
+    def test_evaluate_retriever_tracks_error_count_and_formats_report(self):
+        q1 = BenchmarkQuery(
+            id="QA",
+            category="cat1",
+            query="query a",
+            expected_doc_ids=["doc_a"],
+            ground_truth_answer="ans",
+            key_facts=["f"],
+        )
+        q2 = BenchmarkQuery(
+            id="QB",
+            category="cat1",
+            query="query b",
+            expected_doc_ids=["doc_b"],
+            ground_truth_answer="ans",
+            key_facts=["f"],
+        )
+        mock_retriever = MagicMock()
+        mock_retriever.invoke.side_effect = [
+            [Document(page_content="c", metadata={"doc_id": "doc_a"})],
+            RuntimeError("chroma timeout"),
+        ]
+
+        summary = evaluate_retriever(mock_retriever, [q1, q2], max_k=5)
+        assert summary.error_count == 1
+        assert summary.overall_recall_at_5 == 0.5
+
+        report = format_benchmark_report(summary)
+        assert "Retrieval Errors:        1" in report
+        assert "RuntimeError: chroma timeout" in report
+
+
+class TestEvaluationGate:
+    def _thresholds(self) -> EvalGateThresholds:
+        return EvalGateThresholds(
+            min_recall_at_3=0.85,
+            min_recall_at_5=0.90,
+            min_mrr=0.80,
+            max_errors=0,
+        )
+
+    def test_check_eval_gate_passes_when_thresholds_met(self):
+        summary = BenchmarkSummary(
+            total_queries=10,
+            overall_recall_at_3=0.90,
+            overall_recall_at_5=1.00,
+            overall_mrr=0.92,
+            error_count=0,
+            category_metrics={},
+            query_results=[],
+        )
+        gate = check_eval_gate(summary, self._thresholds())
+        assert gate.passed is True
+        assert gate.failures == []
+
+    def test_check_eval_gate_fails_on_poor_retrieval(self):
+        summary = BenchmarkSummary(
+            total_queries=10,
+            overall_recall_at_3=0.0,
+            overall_recall_at_5=0.0,
+            overall_mrr=0.0,
+            error_count=0,
+            category_metrics={},
+            query_results=[],
+        )
+        gate = check_eval_gate(summary, self._thresholds())
+        assert gate.passed is False
+        joined = " | ".join(gate.failures)
+        assert "Recall@3" in joined
+        assert "Recall@5" in joined
+        assert "MRR" in joined
+
+    def test_check_eval_gate_fails_on_retrieval_errors_despite_high_recall(self):
+        summary = BenchmarkSummary(
+            total_queries=10,
+            overall_recall_at_3=0.90,
+            overall_recall_at_5=0.90,
+            overall_mrr=0.90,
+            error_count=1,
+            category_metrics={},
+            query_results=[],
+        )
+        gate = check_eval_gate(summary, self._thresholds())
+        assert gate.passed is False
+        assert any("Retrieval errors 1 exceeded maximum 0" in f for f in gate.failures)
+
+    def test_check_eval_gate_fails_closed_on_zero_queries(self):
+        summary = BenchmarkSummary(
+            total_queries=0,
+            overall_recall_at_3=0.0,
+            overall_recall_at_5=0.0,
+            overall_mrr=0.0,
+            error_count=0,
+            category_metrics={},
+            query_results=[],
+        )
+        gate = check_eval_gate(summary, self._thresholds())
+        assert gate.passed is False
+        assert "No evaluation queries were executed" in gate.failures
+
 
 class TestEvalCLI:
     def test_cli_parser_registers_eval(self):
@@ -175,3 +297,86 @@ class TestEvalCLI:
         with pytest.raises(SystemExit) as exc:
             parser.parse_args(["eval", "--help"])
         assert exc.value.code == 0
+
+    def test_cli_eval_enforce_gate_blocks_bad_retriever(self, capsys):
+        bad_retriever = RunnableLambda(
+            lambda _: [Document(page_content="unrelated", metadata={"doc_id": "wrong_doc"})]
+        )
+        with (
+            patch("navy_rag.cli.eval.validate_settings"),
+            patch("navy_rag.cli.eval.get_retriever", return_value=bad_retriever),
+        ):
+            code = main(["eval", "--enforce-gate"])
+
+        captured = capsys.readouterr().out
+        assert code == 1
+        assert "EVALUATION GATE FAILED:" in captured
+
+    def test_cli_eval_enforce_gate_blocks_all_error_retriever(self, capsys):
+        failing_retriever = MagicMock()
+        failing_retriever.invoke.side_effect = ConnectionError("backend down")
+        with (
+            patch("navy_rag.cli.eval.validate_settings"),
+            patch("navy_rag.cli.eval.get_retriever", return_value=failing_retriever),
+        ):
+            code = main(["eval", "--enforce-gate"])
+
+        captured = capsys.readouterr().out
+        assert code == 1
+        assert "Retrieval Errors:        50" in captured
+        assert "EVALUATION GATE FAILED:" in captured
+
+    def test_cli_eval_enforce_gate_passes_healthy_retriever(self, capsys):
+        doc_by_query = {q.query: q.expected_doc_ids[0] for q in load_benchmark_dataset()}
+        healthy_retriever = RunnableLambda(
+            lambda q_text: [
+                Document(page_content="match", metadata={"doc_id": doc_by_query[q_text]})
+            ]
+        )
+        with (
+            patch("navy_rag.cli.eval.validate_settings"),
+            patch("navy_rag.cli.eval.get_retriever", return_value=healthy_retriever),
+        ):
+            code = main(["eval", "--enforce-gate"])
+
+        captured = capsys.readouterr().out
+        assert code == 0
+        assert "EVALUATION GATE PASSED." in captured
+
+    def test_cli_eval_reporting_mode_without_gate_returns_zero(self):
+        bad_retriever = RunnableLambda(
+            lambda _: [Document(page_content="unrelated", metadata={"doc_id": "wrong_doc"})]
+        )
+        with (
+            patch("navy_rag.cli.eval.validate_settings"),
+            patch("navy_rag.cli.eval.get_retriever", return_value=bad_retriever),
+        ):
+            code = main(["eval"])
+
+        assert code == 0
+
+    def test_cli_eval_threshold_override_enforces_gate(self):
+        bad_retriever = RunnableLambda(
+            lambda _: [Document(page_content="unrelated", metadata={"doc_id": "wrong_doc"})]
+        )
+        with (
+            patch("navy_rag.cli.eval.validate_settings"),
+            patch("navy_rag.cli.eval.get_retriever", return_value=bad_retriever),
+        ):
+            code = main(["eval", "--min-recall-at-5", "0.90"])
+
+        assert code == 1
+
+    def test_policy_sync_workflow_enforces_eval_gate(self):
+        workflow_path = (
+            Path(__file__).resolve().parents[1] / ".github" / "workflows" / "policy-sync.yml"
+        )
+        workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+        steps = workflow["jobs"]["policy-sync"]["steps"]
+        step_names = [s.get("name", "") for s in steps]
+        gate_idx = step_names.index("Run Unit Test & Golden Evaluation Gate on Policy Change")
+        persist_idx = step_names.index("Persist Updated Corpus and Vector Index to GCS")
+        deploy_idx = step_names.index("Trigger Cloud Build Deployment on Policy Change")
+
+        assert gate_idx < persist_idx < deploy_idx
+        assert "navy-rag eval --method hybrid --enforce-gate" in steps[gate_idx]["run"]

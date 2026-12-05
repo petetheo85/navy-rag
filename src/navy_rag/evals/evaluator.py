@@ -16,6 +16,8 @@ from navy_rag.evals.models import (
     BenchmarkQuery,
     BenchmarkSummary,
     CategoryMetrics,
+    EvalGateResult,
+    EvalGateThresholds,
     QueryEvalResult,
 )
 
@@ -72,10 +74,12 @@ def evaluate_query(
     max_k: int = 5,
 ) -> QueryEvalResult:
     """Evaluate retrieval performance for an individual query."""
+    error_msg: str | None = None
     try:
         retrieved_docs: list[Document] = retriever.invoke(query.query)
     except Exception as exc:
         logger.error("Error retrieving documents for query '%s': %s", query.id, exc)
+        error_msg = f"{type(exc).__name__}: {exc}"
         retrieved_docs = []
 
     retrieved_doc_ids: list[str] = []
@@ -106,6 +110,7 @@ def evaluate_query(
         hit_at_3=hit_at_3,
         hit_at_5=hit_at_5,
         reciprocal_rank=rr,
+        error=error_msg,
     )
 
 
@@ -130,6 +135,7 @@ def evaluate_retriever(
             overall_recall_at_3=0.0,
             overall_recall_at_5=0.0,
             overall_mrr=0.0,
+            error_count=0,
             category_metrics={},
             query_results=[],
         )
@@ -137,6 +143,7 @@ def evaluate_retriever(
     overall_recall_3 = sum(1 for r in results if r.hit_at_3) / total
     overall_recall_5 = sum(1 for r in results if r.hit_at_5) / total
     overall_mrr = sum(r.reciprocal_rank for r in results) / total
+    error_count = sum(1 for r in results if r.error is not None)
 
     category_metrics: dict[str, CategoryMetrics] = {}
     for cat_name, cat_results in category_map.items():
@@ -157,8 +164,44 @@ def evaluate_retriever(
         overall_recall_at_3=overall_recall_3,
         overall_recall_at_5=overall_recall_5,
         overall_mrr=overall_mrr,
+        error_count=error_count,
         category_metrics=category_metrics,
         query_results=results,
+    )
+
+
+def check_eval_gate(
+    summary: BenchmarkSummary,
+    thresholds: EvalGateThresholds,
+) -> EvalGateResult:
+    """Enforce minimum retrieval quality and error tolerances on an evaluation summary."""
+    failures: list[str] = []
+    if summary.total_queries == 0:
+        failures.append("No evaluation queries were executed")
+    else:
+        if summary.error_count > thresholds.max_errors:
+            failures.append(
+                f"Retrieval errors {summary.error_count} exceeded maximum {thresholds.max_errors}"
+            )
+        if summary.overall_recall_at_3 < thresholds.min_recall_at_3:
+            failures.append(
+                f"Recall@3 {summary.overall_recall_at_3:.3f} below minimum "
+                f"{thresholds.min_recall_at_3:.3f}"
+            )
+        if summary.overall_recall_at_5 < thresholds.min_recall_at_5:
+            failures.append(
+                f"Recall@5 {summary.overall_recall_at_5:.3f} below minimum "
+                f"{thresholds.min_recall_at_5:.3f}"
+            )
+        if summary.overall_mrr < thresholds.min_mrr:
+            failures.append(
+                f"MRR {summary.overall_mrr:.3f} below minimum {thresholds.min_mrr:.3f}"
+            )
+
+    return EvalGateResult(
+        passed=not failures,
+        thresholds=thresholds,
+        failures=failures,
     )
 
 
@@ -170,6 +213,7 @@ def format_benchmark_report(summary: BenchmarkSummary) -> str:
         f"Overall Recall@3:        {summary.overall_recall_at_3 * 100:.1f}%",
         f"Overall Recall@5:        {summary.overall_recall_at_5 * 100:.1f}%",
         f"Overall MRR:             {summary.overall_mrr:.3f}",
+        f"Retrieval Errors:        {summary.error_count}",
         f"{'Category':<26} | {'Count':<5} | {'Recall@3':<8} | {'Recall@5':<8} | {'MRR':<5}",
     ]
 
@@ -179,6 +223,12 @@ def format_benchmark_report(summary: BenchmarkSummary) -> str:
         lines.append(
             f"{cat:<26} | {m.total_queries:<5} | {rec3_str} | {rec5_str} | {m.mrr:>5.3f}"
         )
+
+    errored = [r for r in summary.query_results if r.error]
+    if errored:
+        lines.append(f"\nRetrieval Errors ({len(errored)} queries):")
+        for err_res in errored:
+            lines.append(f"  - [{err_res.query_id}] ({err_res.category}) {err_res.error}")
 
     misses = [r for r in summary.query_results if not r.hit_at_5]
     if misses:

@@ -7,11 +7,16 @@ import json
 import logging
 from pathlib import Path
 
+from pydantic import ValidationError
+
+from navy_rag.config import settings, validate_settings
 from navy_rag.evals.evaluator import (
+    check_eval_gate,
     evaluate_retriever,
     format_benchmark_report,
     load_benchmark_dataset,
 )
+from navy_rag.evals.models import EvalGateThresholds
 from navy_rag.retrieval.retriever import get_retriever
 
 logger = logging.getLogger(__name__)
@@ -34,7 +39,33 @@ def execute(args: argparse.Namespace) -> int:
         logger.warning("No evaluation queries to execute.")
         return 1
 
-    from navy_rag.config import validate_settings
+    # Explicit threshold overrides imply enforcement so callers cannot silently no-op flags.
+    enforce_gate = bool(args.enforce_gate) or any(
+        v is not None
+        for v in (args.min_recall_at_3, args.min_recall_at_5, args.min_mrr, args.max_errors)
+    )
+    thresholds: EvalGateThresholds | None = None
+    if enforce_gate:
+        try:
+            thresholds = EvalGateThresholds(
+                min_recall_at_3=(
+                    args.min_recall_at_3
+                    if args.min_recall_at_3 is not None
+                    else settings.eval_min_recall_at_3
+                ),
+                min_recall_at_5=(
+                    args.min_recall_at_5
+                    if args.min_recall_at_5 is not None
+                    else settings.eval_min_recall_at_5
+                ),
+                min_mrr=args.min_mrr if args.min_mrr is not None else settings.eval_min_mrr,
+                max_errors=(
+                    args.max_errors if args.max_errors is not None else settings.eval_max_errors
+                ),
+            )
+        except ValidationError as exc:
+            logger.error("Invalid evaluation gate threshold: %s", exc)
+            return 1
 
     validate_settings()
     logger.info("Initializing retriever (method=%s, k=%d)...", args.method, args.k)
@@ -54,6 +85,16 @@ def execute(args: argparse.Namespace) -> int:
         with out_path.open("w", encoding="utf-8") as fh:
             json.dump(summary.model_dump(), fh, indent=2)
         logger.info("Saved evaluation JSON metrics to %s", out_path)
+
+    if thresholds is not None:
+        gate = check_eval_gate(summary, thresholds)
+        if not gate.passed:
+            print("EVALUATION GATE FAILED:")
+            for reason in gate.failures:
+                print(f"  - {reason}")
+            logger.error("Evaluation gate failed: %s", "; ".join(gate.failures))
+            return 1
+        print("EVALUATION GATE PASSED.")
 
     return 0
 
@@ -94,5 +135,35 @@ def register_subcommand(subparsers: argparse._SubParsersAction) -> None:
         type=str,
         default=None,
         help="Optional path to save full JSON evaluation results",
+    )
+    parser.add_argument(
+        "--enforce-gate",
+        action="store_true",
+        default=False,
+        help="Exit nonzero if metrics fall below thresholds or retrieval errors exceed max",
+    )
+    parser.add_argument(
+        "--min-recall-at-3",
+        type=float,
+        default=None,
+        help=f"Minimum Recall@3 required by gate (default: {settings.eval_min_recall_at_3})",
+    )
+    parser.add_argument(
+        "--min-recall-at-5",
+        type=float,
+        default=None,
+        help=f"Minimum Recall@5 required by gate (default: {settings.eval_min_recall_at_5})",
+    )
+    parser.add_argument(
+        "--min-mrr",
+        type=float,
+        default=None,
+        help=f"Minimum MRR required by gate (default: {settings.eval_min_mrr})",
+    )
+    parser.add_argument(
+        "--max-errors",
+        type=int,
+        default=None,
+        help=f"Maximum retrieval errors allowed by gate (default: {settings.eval_max_errors})",
     )
     parser.set_defaults(handler=execute)

@@ -7,58 +7,24 @@ Retrieval-augmented generation system for U.S. Navy recruiting policies, built w
 
 > **Disclaimer:** Unofficial demonstration system. Not affiliated with, endorsed by, or representing the U.S. Navy or the Department of Defense. Verify official policy through authorized recruiting and command channels.
 
-## Setup
+## Quick Demo
 
-```bash
-git clone https://github.com/petetheo85/navy-rag.git
-cd navy-rag
+Hosted UI: [navy-rag on Cloud Run](https://navy-rag-676509381448.us-central1.run.app)
 
-python -m venv venv && source venv/bin/activate
-pip install -e ".[dev]"
-```
+Three queries to verify citation grounding and scope guardrails:
 
-Configure environment variables:
+1. **Citation lookup:** `"What is the Navy tattoo policy?"` — returns policy thresholds grounded in `NAVPERS 15665J Ch. 2`.
+2. **Eligibility / waiver lookup:** `"Can a prior-service applicant with an RE-4 code enlist?"` — returns non-waiverable eligibility criteria from `MILPERSMAN 1133-020`.
+3. **Scope guardrail:** `"How do I bake sourdough bread?"` — refuses as out of scope without running vector retrieval.
 
-```bash
-cp .env.example .env
-```
-
-Set `GOOGLE_API_KEY` in `.env`:
-
-```bash
-GOOGLE_API_KEY=your_gemini_api_key
-```
-
-## Usage
-
-### Web UI & API
+Run locally against the checked-in ChromaDB index:
 
 ```bash
 # Streamlit web interface
 streamlit run app.py
 
-# Headless FastAPI server
+# Read only FastAPI service
 uvicorn navy_rag.api.main:app --host 127.0.0.1 --port 8000
-```
-
-### CLI Commands
-
-```bash
-# Differential policy sync (respects weekly/monthly/quarterly cadences)
-navy-rag sync --respect-cadence
-
-# Probe all upstream directives and crawlers immediately
-navy-rag sync --all
-
-# Dry-run upstream check without modifying files or vector store
-navy-rag sync --dry-run
-
-# Run the 50-query retrieval benchmark
-navy-rag eval
-
-# Run unit tests and linter
-pytest tests/
-ruff check src/ tests/ app.py
 ```
 
 ## Architecture
@@ -67,16 +33,18 @@ ruff check src/ tests/ app.py
 User Inquiry
      │
      ▼
-Streamlit Web UI / FastAPI
+Streamlit Web UI / Read-Only FastAPI (/api/chat, /api/health)
      │
      ▼
 LangGraph State Machine
-  ├── Scope Evaluation (recruiting policy vs. out-of-scope deflection)
-  ├── Lexicon Expansion (military acronyms & conversational context)
-  ├── Hybrid Retrieval (Dense + BM25 RRF with directive diversity)
-  ├── Lexical Grounding Check (relevance verification & referral routing)
-  └── Grounded Generation (deterministic [DOC-N] page-level citations)
+  ├── Scope Classifier        (in_scope_with_docs | in_scope_no_docs | out_of_scope)
+  ├── Lexicon & Query Rewrite (military acronyms & conversational follow-up context)
+  ├── Hybrid RRF Retrieval    (Dense MMR + BM25 with directive diversity cap)
+  ├── Grounding Check         (minimum chunk count & lexical overlap; 1 retry on miss)
+  └── Grounded Generation     (fail-closed [DOC-N] citation check -> recruiter referral on miss)
 ```
+
+All generation paths—including FastAPI `stream=true` requests—execute through the full LangGraph workflow and fail-closed citation filter. Uncited responses or invalid `DOC-N` references return no sources and route to a recruiter referral message rather than falling back to retrieved context.
 
 ### Hybrid Retrieval & Corpus Skew
 
@@ -98,17 +66,64 @@ Evaluated against `data/evals/golden_dataset.yaml` (50 verified queries across e
 
 `navy-rag sync` keeps the corpus aligned with upstream DoD and MyNavyHR publications without re-embedding unchanged documents:
 
-- **Tiered Cadences:** Directives are scheduled by update frequency (`weekly`, `monthly`, `quarterly`).
-- **Conditional Probing:** Sends HTTP `HEAD` requests (`ETag`, `Last-Modified`, `Content-Length`) and uses `curl_cffi` TLS fingerprint impersonation for Akamai-protected `.navy.mil` endpoints. Falls back to existing local PDFs if an upstream portal is unavailable.
-- **Hash-Aware Re-Indexing:** Computes `SHA-256` digests on downloaded files and purges/re-embeds only the modified directive's chunks in ChromaDB.
-- **State Persistence:** Scheduled GitHub Actions workflows (`.github/workflows/policy-sync.yml`) hydrate `data/raw/` and `chroma_db/` from Google Cloud Storage, execute differential sync and regression tests, and trigger Cloud Build deployments only when policy changes occur.
+- **Tiered Cadences & Conditional Probing:** Directives run on `weekly`, `monthly`, and `quarterly` schedules using HTTP `HEAD` (`ETag`, `Last-Modified`, `Content-Length`) and `curl_cffi` TLS impersonation for Akamai-protected `.navy.mil` hosts.
+- **Atomic Staged Replacement:** Changed PDFs are hashed (`SHA-256`) and staged under generation-scoped chunk IDs, verified in ChromaDB, and committed before retiring superseded chunk IDs; mid-batch failures roll back staged chunks and leave the prior index intact.
+- **Gated CI Pipeline:** `.github/workflows/policy-sync.yml` runs `pytest` and `navy-rag eval --method hybrid --enforce-gate` before persisting updated state to GCS or triggering Cloud Build.
+
+## Setup
+
+```bash
+git clone https://github.com/petetheo85/navy-rag.git
+cd navy-rag
+
+python -m venv venv && source venv/bin/activate
+pip install -e ".[dev]"
+cp .env.example .env
+```
+
+Set `GOOGLE_API_KEY` in `.env` (validated at startup; placeholder or missing keys fail fast):
+
+```bash
+GOOGLE_API_KEY=your_google_api_key_here
+```
+
+Optional CLI sync commands:
+
+```bash
+navy-rag sync --respect-cadence   # Probe due directives only
+navy-rag sync --all               # Probe all directives and crawlers immediately
+navy-rag sync --dry-run           # Check upstream headers without modifying disk or index
+```
+
+## Tests & Evaluation
+
+```bash
+# Run unit and integration tests
+pytest tests/
+
+# Run linter
+ruff check src/ tests/ app.py
+
+# Run the 50-query retrieval gate (exits nonzero below thresholds or on retrieval errors)
+navy-rag eval --method hybrid --enforce-gate
+```
+
+The test suite verifies fail-closed citation parsing and graph routing, FastAPI streaming guardrail parity and threadpool offloading, CLI evaluation gate enforcement, and failure-injection rollback against ChromaDB.
+
+## Known Limitations
+
+- **Buffered API streaming:** `POST /api/chat` with `stream=true` runs the full LangGraph pipeline and citation verification before writing the response; token-level streaming with structured SSE citation events is not implemented.
+- **Local CORS configuration:** FastAPI binds to `127.0.0.1` for local development with wildcard CORS (`*`); restrict `allow_origins` before exposing FastAPI directly behind a reverse proxy.
+- **Retrieval-only CI gate:** `navy-rag eval --enforce-gate` enforces retrieval `Recall@3`, `Recall@5`, `MRR`, and zero retrieval errors; automated answer faithfulness and citation-precision scoring are not yet gated in CI.
+- **CLI-only administration:** Ingestion and policy synchronization run exclusively via the CLI and GitHub Actions (`navy-rag ingest`, `navy-rag sync`) with no HTTP admin endpoints.
+- **PySpark smoke test dependency:** `tests/test_spark.py` requires a local Java Runtime (`JDK`); run `pytest tests/ --ignore=tests/test_spark.py` in environments without Java.
 
 ## Project Structure
 
 ```
 navy-rag/
 ├── .github/workflows/
-│   └── policy-sync.yml         # Scheduled GitHub Actions sync & deployment pipeline
+│   └── policy-sync.yml         # Scheduled GitHub Actions sync, eval gate & deployment
 ├── src/navy_rag/
 │   ├── config.py               # Environment & settings configuration
 │   ├── llm/provider.py         # LLM client initialization
@@ -116,7 +131,7 @@ navy-rag/
 │   │   ├── downloader.py       # Bronze-layer downloader & HTTP conditional probing
 │   │   ├── loader.py           # PDF loader, metadata normalization & SHA-256 hashing
 │   │   ├── chunker.py          # Token-aware recursive text chunking
-│   │   ├── embedder.py         # ChromaDB client & differential chunk updates
+│   │   ├── embedder.py         # ChromaDB client & atomic differential chunk updates
 │   │   ├── sync.py             # Differential policy sync orchestrator
 │   │   └── crawlers/           # MILPERSMAN and NAVPERS 15665J crawlers
 │   ├── retrieval/
@@ -125,11 +140,11 @@ navy-rag/
 │   │   └── query_processor.py  # Military acronym expander & query contextualizer
 │   ├── chain/
 │   │   ├── prompts.py          # System and classification prompts
-│   │   ├── rag_chain.py        # LCEL synthesis chain & [DOC-N] citation parser
+│   │   ├── rag_chain.py        # LCEL synthesis chain & fail-closed [DOC-N] parser
 │   │   └── graph.py            # LangGraph state machine & guardrails
-│   ├── evals/                  # Benchmark evaluation harness (Recall@K, MRR)
+│   ├── evals/                  # Benchmark evaluation harness & threshold gate
 │   ├── cli/                    # CLI subcommand adapters
-│   └── api/                    # FastAPI route handlers
+│   └── api/                    # Read-only FastAPI route handlers (/api/chat, /api/health)
 ├── assets/                     # UI assets and stylesheet
 ├── data/
 │   ├── manifests/              # Declarative corpus manifest (YAML)

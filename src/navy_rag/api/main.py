@@ -20,7 +20,6 @@ from navy_rag.api.models import (
     SyncResponse,
 )
 from navy_rag.chain.graph import run_graph
-from navy_rag.chain.rag_chain import stream_rag
 from navy_rag.config import settings, validate_settings
 
 logger = logging.getLogger(__name__)
@@ -62,21 +61,11 @@ async def health() -> HealthResponse:
     )
 
 
+# Synchronous handler so FastAPI dispatches blocking LangGraph/LLM work to its
+# worker threadpool instead of stalling the asyncio event loop.
 @app.post("/api/chat", response_model=ChatResponse, tags=["rag"])
-async def chat(request: ChatRequest) -> ChatResponse | StreamingResponse:
-    """Process an inquiry through the RAG workflow with optional token streaming."""
-    if request.stream:
-
-        async def token_stream() -> AsyncIterator[str]:
-            async for token in stream_rag(
-                request.question,
-                audience=request.audience,
-                chat_history=request.chat_history,
-            ):
-                yield token
-
-        return StreamingResponse(token_stream(), media_type="text/plain")
-
+def chat(request: ChatRequest) -> ChatResponse | StreamingResponse:
+    """Process an inquiry through the RAG workflow with optional response streaming."""
     try:
         result = run_graph(
             request.question,
@@ -90,6 +79,11 @@ async def chat(request: ChatRequest) -> ChatResponse | StreamingResponse:
             detail="Failed to process question. Please retry.",
         ) from exc
 
+    if request.stream:
+        # Buffer through run_graph before streaming so scope classification, referral
+        # routing, and fail-closed citation verification run identically in both modes.
+        return StreamingResponse(iter((result["answer"],)), media_type="text/plain")
+
     return ChatResponse(
         answer=result["answer"],
         scope=result["scope"],
@@ -97,8 +91,9 @@ async def chat(request: ChatRequest) -> ChatResponse | StreamingResponse:
     )
 
 
+# Synchronous handler to offload blocking PDF loading and embedding off the event loop.
 @app.post("/api/ingest", response_model=IngestResponse, tags=["admin"])
-async def ingest() -> IngestResponse:
+def ingest() -> IngestResponse:
     """Trigger manual re-indexing of documents in the data directory."""
     from navy_rag.ingestion.chunker import chunk_documents
     from navy_rag.ingestion.embedder import embed_and_store
@@ -116,8 +111,9 @@ async def ingest() -> IngestResponse:
     )
 
 
+# Synchronous handler to offload blocking upstream HTTP probing and indexing off the event loop.
 @app.post("/api/sync", response_model=SyncResponse, tags=["admin"])
-async def sync(request: SyncRequest | None = None) -> SyncResponse:
+def sync(request: SyncRequest | None = None) -> SyncResponse:
     """Probe upstream directives by cadence and differentially re-index changed PDFs."""
     from navy_rag.ingestion.sync import run_policy_sync
 

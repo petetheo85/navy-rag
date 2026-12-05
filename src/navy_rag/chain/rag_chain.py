@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import Sequence
 
 from langchain_core.documents import Document
 from langchain_core.output_parsers import StrOutputParser
@@ -308,33 +308,3 @@ def invoke_rag(
         "retrieved_sources": unique_sources,
         "has_context": bool(retrieved_docs),
     }
-
-
-async def stream_rag(
-    question: str,
-    *,
-    audience: str | None = None,
-    chat_history: list | None = None,
-    docs: list[Document] | None = None,
-) -> AsyncIterator[str]:
-    """Stream grounded response tokens as they arrive from the provider."""
-    if docs is not None:
-        retrieved_docs = docs
-    else:
-        retriever = get_retriever(audience=audience)
-        retrieved_docs = retriever.invoke(question)
-
-    consolidated_docs, _ = _consolidate_docs_and_sources(retrieved_docs)
-    context = _format_context(consolidated_docs)
-
-    llm = get_llm(streaming=True)
-    chain = RAG_PROMPT | llm | StrOutputParser()
-
-    async for token in chain.astream(
-        {
-            "context": context,
-            "question": question,
-            "chat_history": chat_history or [],
-        }
-    ):
-        yield token

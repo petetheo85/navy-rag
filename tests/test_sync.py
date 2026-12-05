@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import chromadb
+import pytest
+from langchain_chroma import Chroma
 from langchain_core.documents import Document
+from langchain_core.embeddings import Embeddings
 
 from navy_rag.ingestion.downloader import (
     CorpusDocument,
@@ -200,84 +205,313 @@ class TestUpstreamConditionalProbing:
         session.get.assert_not_called()
 
 
+class _FakeEmbeddings(Embeddings):
+    """Deterministic offline embeddings with optional batch failure injection."""
+
+    def __init__(self, *, fail_on_call: int | None = None) -> None:
+        self.calls = 0
+        self.fail_on_call = fail_on_call
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        self.calls += 1
+        if self.fail_on_call is not None and self.calls == self.fail_on_call:
+            raise RuntimeError("embedding provider outage")
+        return [[float(idx + 1), 0.5, 0.25, 0.125] for idx, _ in enumerate(texts)]
+
+    def embed_query(self, text: str) -> list[float]:
+        return [1.0, 0.5, 0.25, 0.125]
+
+
+def _make_ephemeral_chroma(embeddings: Embeddings) -> tuple[Chroma, chromadb.Collection]:
+    """Create an isolated in-memory Chroma vectorstore and collection."""
+    client = chromadb.EphemeralClient()
+    name = f"test_atomic_{uuid.uuid4().hex[:8]}"
+    vectorstore = Chroma(client=client, collection_name=name, embedding_function=embeddings)
+    collection = client.get_collection(name)
+    return vectorstore, collection
+
+
 class TestHashAwareDifferentialEmbedding:
-    @patch("navy_rag.ingestion.embedder.get_chroma_collection")
-    @patch("navy_rag.ingestion.embedder.get_vectorstore")
-    @patch("navy_rag.retrieval.hybrid.clear_bm25_cache")
-    def test_reindexes_file_when_sha256_changes_with_identical_chunk_count(
+    def _chunk(
         self,
-        mock_clear_bm25,
-        mock_get_vs,
-        mock_get_col,
-    ):
-        mock_vs = MagicMock()
-        mock_get_vs.return_value = mock_vs
-        mock_col = MagicMock()
-        mock_get_col.return_value = mock_col
+        text: str,
+        *,
+        doc_id: str,
+        filename: str,
+        sha256: str,
+        chunk_index: int,
+    ) -> Document:
+        return Document(
+            page_content=text,
+            metadata={
+                "doc_id": doc_id,
+                "filename": filename,
+                "file_sha256": sha256,
+                "chunk_index": chunk_index,
+            },
+        )
 
-        def fake_collection_get(*, where, include, limit=None):
-            fname = where["filename"]
-            if fname == "unchanged.pdf":
-                if include == ["metadatas"]:
-                    return {"metadatas": [{"file_sha256": "sha_same"}]}
-                return {"ids": ["id1", "id2"]}
-            if fname == "updated.pdf":
-                if include == ["metadatas"]:
-                    return {"metadatas": [{"file_sha256": "sha_old"}]}
-                return {"ids": ["id3", "id4"]}
-            return {"ids": [], "metadatas": []}
-
-        mock_col.get.side_effect = fake_collection_get
-
-        chunks = [
-            Document(
-                page_content="Unchanged chunk 1",
-                metadata={
-                    "doc_id": "doc_u",
-                    "filename": "unchanged.pdf",
-                    "file_sha256": "sha_same",
-                    "chunk_index": 0,
-                },
+    def test_reindexes_file_when_sha256_changes_with_identical_chunk_count(self):
+        vectorstore, collection = _make_ephemeral_chroma(_FakeEmbeddings())
+        initial_chunks = [
+            self._chunk(
+                "Unchanged chunk 1",
+                doc_id="doc_u",
+                filename="unchanged.pdf",
+                sha256="sha_same",
+                chunk_index=0,
             ),
-            Document(
-                page_content="Unchanged chunk 2",
-                metadata={
-                    "doc_id": "doc_u",
-                    "filename": "unchanged.pdf",
-                    "file_sha256": "sha_same",
-                    "chunk_index": 1,
-                },
+            self._chunk(
+                "Unchanged chunk 2",
+                doc_id="doc_u",
+                filename="unchanged.pdf",
+                sha256="sha_same",
+                chunk_index=1,
             ),
-            Document(
-                page_content="Updated chunk 1",
-                metadata={
-                    "doc_id": "doc_c",
-                    "filename": "updated.pdf",
-                    "file_sha256": "sha_new",
-                    "chunk_index": 0,
-                },
+            self._chunk(
+                "Old updated chunk 1",
+                doc_id="doc_c",
+                filename="updated.pdf",
+                sha256="sha_old",
+                chunk_index=0,
             ),
-            Document(
-                page_content="Updated chunk 2",
-                metadata={
-                    "doc_id": "doc_c",
-                    "filename": "updated.pdf",
-                    "file_sha256": "sha_new",
-                    "chunk_index": 1,
-                },
+            self._chunk(
+                "Old updated chunk 2",
+                doc_id="doc_c",
+                filename="updated.pdf",
+                sha256="sha_old",
+                chunk_index=1,
             ),
         ]
 
-        with patch("navy_rag.ingestion.embedder.time.sleep"):
-            stored = embed_and_store(chunks, skip_existing=True)
+        with (
+            patch("navy_rag.ingestion.embedder.get_vectorstore", return_value=vectorstore),
+            patch("navy_rag.ingestion.embedder.get_chroma_collection", return_value=collection),
+            patch("navy_rag.ingestion.embedder.time.sleep"),
+        ):
+            assert embed_and_store(initial_chunks, skip_existing=True) == 4
+
+        initial_unchanged_ids = set(
+            collection.get(where={"filename": "unchanged.pdf"}, include=[])["ids"]
+        )
+        initial_updated_ids = set(
+            collection.get(where={"filename": "updated.pdf"}, include=[])["ids"]
+        )
+
+        replacement_chunks = [
+            self._chunk(
+                "Unchanged chunk 1",
+                doc_id="doc_u",
+                filename="unchanged.pdf",
+                sha256="sha_same",
+                chunk_index=0,
+            ),
+            self._chunk(
+                "Unchanged chunk 2",
+                doc_id="doc_u",
+                filename="unchanged.pdf",
+                sha256="sha_same",
+                chunk_index=1,
+            ),
+            self._chunk(
+                "New updated chunk 1",
+                doc_id="doc_c",
+                filename="updated.pdf",
+                sha256="sha_new",
+                chunk_index=0,
+            ),
+            self._chunk(
+                "New updated chunk 2",
+                doc_id="doc_c",
+                filename="updated.pdf",
+                sha256="sha_new",
+                chunk_index=1,
+            ),
+        ]
+
+        with (
+            patch("navy_rag.ingestion.embedder.get_vectorstore", return_value=vectorstore),
+            patch("navy_rag.ingestion.embedder.get_chroma_collection", return_value=collection),
+            patch("navy_rag.retrieval.hybrid.clear_bm25_cache") as mock_clear_bm25,
+            patch("navy_rag.ingestion.embedder.time.sleep"),
+        ):
+            stored = embed_and_store(replacement_chunks, skip_existing=True)
 
         assert stored == 2
-        mock_col.delete.assert_called_once_with(where={"filename": "updated.pdf"})
-        mock_vs.add_documents.assert_called_once()
-        added_docs = mock_vs.add_documents.call_args[0][0]
-        assert len(added_docs) == 2
-        assert all(d.metadata["filename"] == "updated.pdf" for d in added_docs)
         mock_clear_bm25.assert_called_once()
+
+        final_unchanged = collection.get(
+            where={"filename": "unchanged.pdf"},
+            include=["documents"],
+        )
+        assert set(final_unchanged["ids"]) == initial_unchanged_ids
+        assert set(final_unchanged["documents"]) == {"Unchanged chunk 1", "Unchanged chunk 2"}
+
+        final_updated = collection.get(
+            where={"filename": "updated.pdf"},
+            include=["documents", "metadatas"],
+        )
+        assert len(final_updated["ids"]) == 2
+        assert set(final_updated["ids"]).isdisjoint(initial_updated_ids)
+        assert set(final_updated["documents"]) == {"New updated chunk 1", "New updated chunk 2"}
+        assert all(m["file_sha256"] == "sha_new" for m in final_updated["metadatas"])
+
+    def test_mid_replacement_failure_preserves_existing_chunks_and_rolls_back_staged(self):
+        seed_store, collection = _make_ephemeral_chroma(_FakeEmbeddings())
+        original_chunks = [
+            self._chunk(
+                "Original chunk 1",
+                doc_id="doc_c",
+                filename="updated.pdf",
+                sha256="sha_old",
+                chunk_index=0,
+            ),
+            self._chunk(
+                "Original chunk 2",
+                doc_id="doc_c",
+                filename="updated.pdf",
+                sha256="sha_old",
+                chunk_index=1,
+            ),
+        ]
+
+        with (
+            patch("navy_rag.ingestion.embedder.get_vectorstore", return_value=seed_store),
+            patch("navy_rag.ingestion.embedder.get_chroma_collection", return_value=collection),
+            patch("navy_rag.ingestion.embedder.time.sleep"),
+        ):
+            assert embed_and_store(original_chunks, skip_existing=True) == 2
+
+        original_ids = set(collection.get(where={"filename": "updated.pdf"}, include=[])["ids"])
+
+        # Fail on batch 2 of 2 after batch 1 has already persisted to Chroma.
+        failing_store = Chroma(
+            client=seed_store._client,
+            collection_name=collection.name,
+            embedding_function=_FakeEmbeddings(fail_on_call=2),
+        )
+        new_chunks = [
+            self._chunk(
+                f"Replacement chunk {i}",
+                doc_id="doc_c",
+                filename="updated.pdf",
+                sha256="sha_new",
+                chunk_index=i,
+            )
+            for i in range(4)
+        ]
+
+        with (
+            patch("navy_rag.ingestion.embedder.get_vectorstore", return_value=failing_store),
+            patch("navy_rag.ingestion.embedder.get_chroma_collection", return_value=collection),
+            patch("navy_rag.retrieval.hybrid.clear_bm25_cache") as mock_clear_bm25,
+            patch("navy_rag.ingestion.embedder.time.sleep"),
+            pytest.raises(RuntimeError, match="embedding provider outage"),
+        ):
+            embed_and_store(new_chunks, skip_existing=True, batch_size=2)
+
+        mock_clear_bm25.assert_not_called()
+        after_failure = collection.get(
+            where={"filename": "updated.pdf"},
+            include=["documents", "metadatas"],
+        )
+        assert set(after_failure["ids"]) == original_ids
+        assert set(after_failure["documents"]) == {"Original chunk 1", "Original chunk 2"}
+        assert all(m["file_sha256"] == "sha_old" for m in after_failure["metadatas"])
+
+    def test_multi_file_replacement_failure_on_second_file_preserves_both_files(self):
+        seed_store, collection = _make_ephemeral_chroma(_FakeEmbeddings())
+        initial_chunks = [
+            self._chunk(
+                "Doc A old 1",
+                doc_id="doc_a",
+                filename="doc_a.pdf",
+                sha256="sha_a_old",
+                chunk_index=0,
+            ),
+            self._chunk(
+                "Doc A old 2",
+                doc_id="doc_a",
+                filename="doc_a.pdf",
+                sha256="sha_a_old",
+                chunk_index=1,
+            ),
+            self._chunk(
+                "Doc B old 1",
+                doc_id="doc_b",
+                filename="doc_b.pdf",
+                sha256="sha_b_old",
+                chunk_index=0,
+            ),
+            self._chunk(
+                "Doc B old 2",
+                doc_id="doc_b",
+                filename="doc_b.pdf",
+                sha256="sha_b_old",
+                chunk_index=1,
+            ),
+        ]
+
+        with (
+            patch("navy_rag.ingestion.embedder.get_vectorstore", return_value=seed_store),
+            patch("navy_rag.ingestion.embedder.get_chroma_collection", return_value=collection),
+            patch("navy_rag.ingestion.embedder.time.sleep"),
+        ):
+            assert embed_and_store(initial_chunks, skip_existing=True) == 4
+
+        old_a_ids = set(collection.get(where={"filename": "doc_a.pdf"}, include=[])["ids"])
+        old_b_ids = set(collection.get(where={"filename": "doc_b.pdf"}, include=[])["ids"])
+
+        failing_store = Chroma(
+            client=seed_store._client,
+            collection_name=collection.name,
+            embedding_function=_FakeEmbeddings(fail_on_call=2),
+        )
+        replacement_chunks = [
+            self._chunk(
+                "Doc A new 1",
+                doc_id="doc_a",
+                filename="doc_a.pdf",
+                sha256="sha_a_new",
+                chunk_index=0,
+            ),
+            self._chunk(
+                "Doc A new 2",
+                doc_id="doc_a",
+                filename="doc_a.pdf",
+                sha256="sha_a_new",
+                chunk_index=1,
+            ),
+            self._chunk(
+                "Doc B new 1",
+                doc_id="doc_b",
+                filename="doc_b.pdf",
+                sha256="sha_b_new",
+                chunk_index=0,
+            ),
+            self._chunk(
+                "Doc B new 2",
+                doc_id="doc_b",
+                filename="doc_b.pdf",
+                sha256="sha_b_new",
+                chunk_index=1,
+            ),
+        ]
+
+        with (
+            patch("navy_rag.ingestion.embedder.get_vectorstore", return_value=failing_store),
+            patch("navy_rag.ingestion.embedder.get_chroma_collection", return_value=collection),
+            patch("navy_rag.ingestion.embedder.time.sleep"),
+            pytest.raises(RuntimeError, match="embedding provider outage"),
+        ):
+            embed_and_store(replacement_chunks, skip_existing=True, batch_size=2)
+
+        final_a = collection.get(where={"filename": "doc_a.pdf"}, include=["documents"])
+        final_b = collection.get(where={"filename": "doc_b.pdf"}, include=["documents"])
+        assert set(final_a["ids"]) == old_a_ids
+        assert set(final_a["documents"]) == {"Doc A old 1", "Doc A old 2"}
+        assert set(final_b["ids"]) == old_b_ids
+        assert set(final_b["documents"]) == {"Doc B old 1", "Doc B old 2"}
 
 
 class TestPolicySyncOrchestrator:

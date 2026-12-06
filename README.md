@@ -77,9 +77,11 @@ git clone https://github.com/petetheo85/navy-rag.git
 cd navy-rag
 
 python -m venv venv && source venv/bin/activate
-pip install -e ".[dev]"
+pip install -c constraints.txt -e ".[dev]"
 cp .env.example .env
 ```
+
+`constraints.txt` pins the tested Python 3.11 dependency graph used by CI and Docker (refresh via `uv pip compile pyproject.toml --extra dev --universal --python-version 3.11 -o constraints.txt`).
 
 Set `GOOGLE_API_KEY` in `.env` (validated at startup; placeholder or missing keys fail fast):
 

@@ -10,12 +10,12 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
     && rm -rf /var/lib/apt/lists/*
 
 # Install python dependencies into an isolated virtual environment
-COPY pyproject.toml ./
+COPY pyproject.toml constraints.txt ./
 
 RUN python -m venv /opt/venv && \
     /opt/venv/bin/pip install --no-cache-dir --upgrade pip && \
     mkdir -p src/navy_rag && touch src/navy_rag/__init__.py && \
-    /opt/venv/bin/pip install --no-cache-dir .
+    /opt/venv/bin/pip install --no-cache-dir -c constraints.txt .
 
 # Copy full application source code and install package without reinstalling dependencies
 COPY src/ src/
